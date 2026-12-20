@@ -19,10 +19,20 @@ useful parts of `top`, `htop`, `ptop` and `btop++` in one small binary.
 | Tree view | Parent / child tree with guides, sorted within each level | htop |
 | Actions | Signal menu (TERM, KILL, INT, HUP, QUIT, STOP, CONT, USR1, USR2), renice up and down | htop, top |
 | Details | Per-process popup with parent, exe, cwd, state, age, full command line | ptop |
-| UI | Rounded panels, truecolor gradients, 5 themes, full mouse support, pause, adjustable refresh | btop++ |
+| UI | Rounded panels, truecolor gradients, 450+ themes with a searchable live-preview picker, full mouse support, pause, adjustable refresh | btop++ |
 | Kernel threads | Hidden by default, `K` toggles them | htop |
 
 ## Install
+
+Install system-wide, for all users (needs git, a C linker and Rust 1.88 or newer):
+
+```sh
+git clone https://github.com/n0man-ch0wdhury/xtop.git && cd xtop && cargo build --release --locked && sudo /usr/bin/install -Dm755 target/release/xtop /usr/local/bin/xtop
+```
+
+Only the final copy uses `sudo`. To uninstall: `sudo rm /usr/local/bin/xtop`.
+
+Or build and run it from a checkout without installing:
 
 ```sh
 cargo build --release
@@ -46,7 +56,7 @@ Delete that file if you need a binary you can copy to other CPUs.
 | Enter | process details |
 | Space | pause updates |
 | `+` `-` | slower / faster refresh |
-| `T` | next theme |
+| `T` | theme picker: type to search, Up Down to preview, Enter keeps it, Esc cancels |
 | `K` | show or hide kernel threads |
 | `?` | help |
 | `q` or Ctrl-C | quit |
@@ -55,13 +65,32 @@ Delete that file if you need a binary you can copy to other CPUs.
 
 ```
 -d, --delay <ms>       refresh interval (default 1000, minimum 250)
-    --theme <name>     nova | tokyo | gruvbox | nord | mono
+    --theme <name>     colour theme (default xtop)
+    --list-themes      print all theme names and exit
     --tree             start in tree view
     --no-mouse         do not capture the mouse
     --snapshot <WxH>   print one frame as ANSI text and exit
     --keys <list>      with --snapshot, keys to press first (for example t,down,enter)
     --bench <N>        headless timing of N collect + sort + render cycles
 ```
+
+## Themes
+
+Five themes are made for xtop: `xtop`, `tokyo`, `gruvbox`, `nord` and `mono`. They keep your
+terminal's own background. Another 450 come from the terminal palettes collected by
+[theme.sh](https://github.com/lemnos/theme.sh), including light ones, and paint their own background.
+Colours that would be hard to read on that background are adjusted for contrast.
+
+```sh
+xtop --list-themes | grep solarized
+xtop --theme dracula
+```
+
+The theme is not saved between runs. To keep one, add `alias xtop='xtop --theme dracula'` to your
+shell configuration.
+
+theme.sh is MIT licensed (see `themes/LICENSE-theme.sh`). Each palette belongs to its author; theme.sh
+keeps a [partial list of credits](https://github.com/lemnos/theme.sh/blob/master/CREDITS.md).
 
 ## Why it is fast
 

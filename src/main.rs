@@ -19,7 +19,8 @@ USAGE: xtop [OPTIONS]
 
 OPTIONS:
   -d, --delay <ms>       refresh interval in milliseconds (default 1000, min 250)
-      --theme <name>     nova | tokyo | gruvbox | nord | mono (default nova)
+      --theme <name>     colour theme (default xtop), press T in xtop to browse them
+      --list-themes      print all theme names and exit
       --tree             start in process tree view
       --no-mouse         do not capture the mouse
       --snapshot <WxH>   render a single frame as ANSI text and exit (for docs and tests)
@@ -58,10 +59,15 @@ fn parse_args() -> Opts {
                 match theme::theme_by_name(&n) {
                     Some(i) => o.theme = i,
                     None => {
-                        eprintln!("unknown theme '{n}'");
+                        eprintln!("unknown theme '{n}', see xtop --list-themes");
                         std::process::exit(2);
                     }
                 }
+            }
+            "--list-themes" => {
+                let names: String = (0..theme::count()).map(|i| format!("{}\n", theme::name(i))).collect();
+                let _ = io::stdout().write_all(names.as_bytes()); // a closed pipe is fine here
+                std::process::exit(0);
             }
             "--tree" => o.tree = true,
             "--no-mouse" => o.mouse = false,

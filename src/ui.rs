@@ -1,6 +1,6 @@
 use crate::app::{App, Mode, SIGNALS, SortKey};
 use crate::collect::clk_tck;
-use crate::theme::Theme;
+use crate::theme::{self, Theme};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -178,9 +178,16 @@ fn meter_line(
 
 // -------------------------------------------------------------------- layout
 
+fn paint_bg(f: &mut Frame, a: Rect, th: &Theme) {
+    if let Some(bg) = th.bg {
+        f.buffer_mut().set_style(a, Style::new().bg(bg));
+    }
+}
+
 pub fn draw(f: &mut Frame, app: &mut App) {
     let th = app.theme();
     let area = f.area();
+    paint_bg(f, area, &th);
     let [hdr, body, foot] = Layout::vertical([Constraint::Length(1), Constraint::Min(0), Constraint::Length(1)]).areas(area);
 
     let hb = body.height;
@@ -229,6 +236,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     match &app.mode {
         Mode::Help => draw_help(f, area, &th),
+        Mode::Themes { query, hits, sel, .. } => draw_themes(f, area, query, hits, *sel, &th),
         Mode::Kill(i) => draw_kill(f, area, app, *i, &th),
         Mode::Detail { pid, cwd, exe } => draw_detail(f, area, app, *pid, cwd, exe, &th),
         _ => {}
@@ -754,6 +762,7 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 
 fn popup<'a>(f: &mut Frame, area: Rect, th: &Theme, title: &'a str) -> Rect {
     f.render_widget(Clear, area);
+    paint_bg(f, area, th);
     let b = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(th.accent))
@@ -775,7 +784,7 @@ fn draw_help(f: &mut Frame, area: Rect, th: &Theme) {
         ("Enter", "process details"),
         ("Space", "pause / resume updates"),
         ("+  -", "slower / faster refresh"),
-        ("T", "cycle colour theme"),
+        ("T", "choose a colour theme (type to search)"),
         ("K", "show / hide kernel threads"),
         ("?  h  F1", "this help"),
         ("q  Ctrl-C", "quit"),
@@ -792,6 +801,47 @@ fn draw_help(f: &mut Frame, area: Rect, th: &Theme) {
         .map(|(k, d)| Line::from(vec![Span::styled(format!(" {k:<24}"), Style::new().fg(th.accent).add_modifier(Modifier::BOLD)), Span::styled(*d, Style::new().fg(th.fg))]))
         .collect();
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_themes(f: &mut Frame, area: Rect, query: &str, hits: &[usize], sel: usize, th: &Theme) {
+    // kept to the right so the preview stays visible
+    let mut a = centered(area, 48, 24);
+    a.x = area.x + (area.width - a.width).saturating_sub(2);
+    let title = format!("themes {}/{}", if hits.is_empty() { 0 } else { sel + 1 }, hits.len());
+    let inner = popup(f, a, th, &title);
+    if inner.height < 4 || inner.width < 20 {
+        return;
+    }
+    let rows = inner.height as usize - 3;
+    let first = sel.saturating_sub(rows / 2).min(hits.len().saturating_sub(rows));
+    let name_w = (inner.width as usize).saturating_sub(12);
+    let mut lines = vec![Line::from(vec![
+        Span::styled(" / ", Style::new().fg(th.accent).add_modifier(Modifier::BOLD)),
+        Span::styled(query.to_string(), Style::new().fg(th.fg)),
+        Span::styled("▏", Style::new().fg(th.accent)),
+    ])];
+    for (i, &idx) in hits.iter().enumerate().skip(first).take(rows) {
+        let t = theme::get(idx);
+        let st = if i == sel { Style::new().bg(th.sel_bg) } else { Style::new() };
+        let mut spans = vec![
+            Span::styled(if i == sel { " ▎" } else { "  " }, Style::new().fg(th.accent).patch(st)),
+            Span::styled(format!("{:<name_w$}", trunc(t.name, name_w)), Style::new().fg(th.fg).patch(st)),
+        ];
+        // swatch: the theme's own colours on its own background
+        let own = t.bg.map_or(Style::new(), |b| Style::new().bg(b));
+        spans.push(Span::styled(" ", own));
+        for c in [t.accent, t.title, t.ramp(0.0), t.ramp(0.5), t.ramp(1.0), t.rgb(t.rx)] {
+            spans.push(Span::styled("●", own.fg(c)));
+        }
+        spans.push(Span::styled(" ", own));
+        lines.push(Line::from(spans));
+    }
+    if hits.is_empty() {
+        lines.push(Line::from(Span::styled("  no theme matches", Style::new().fg(th.dim))));
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+    let hint = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
+    f.render_widget(Paragraph::new(Span::styled(" ↑↓ preview · Enter keep · Esc cancel", Style::new().fg(th.dim))), hint);
 }
 
 fn draw_kill(f: &mut Frame, area: Rect, app: &App, sel: usize, th: &Theme) {

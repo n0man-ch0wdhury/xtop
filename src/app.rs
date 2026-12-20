@@ -1,5 +1,5 @@
 use crate::collect::{FastMap, Proc, System};
-use crate::theme::{THEMES, Theme};
+use crate::theme::{self, Theme};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use std::time::{Duration, Instant};
@@ -58,6 +58,8 @@ pub enum Mode {
     Kill(usize),
     Help,
     Detail { pid: u32, cwd: String, exe: String },
+    /// Theme picker: search text, matching themes, highlighted match, theme to restore on Esc.
+    Themes { query: String, hits: Vec<usize>, sel: usize, prev: usize },
 }
 
 #[derive(Clone, Copy)]
@@ -117,7 +119,7 @@ impl App {
     }
 
     pub fn theme(&self) -> Theme {
-        THEMES[self.theme_idx % THEMES.len()]
+        theme::get(self.theme_idx)
     }
 
     pub fn refresh(&mut self) {
@@ -332,6 +334,41 @@ impl App {
                     self.mode = Mode::Normal;
                 }
             }
+            Mode::Themes { query, hits, sel, prev } => {
+                let last = hits.len().saturating_sub(1);
+                match k.code {
+                    KeyCode::Esc => {
+                        self.theme_idx = *prev;
+                        self.mode = Mode::Normal;
+                        return;
+                    }
+                    KeyCode::Enter => {
+                        self.mode = Mode::Normal;
+                        self.flash(format!("theme {0} (keep it with --theme {0})", theme::name(self.theme_idx)));
+                        return;
+                    }
+                    KeyCode::Up => *sel = sel.saturating_sub(1),
+                    KeyCode::Down => *sel = (*sel + 1).min(last),
+                    KeyCode::PageUp => *sel = sel.saturating_sub(10),
+                    KeyCode::PageDown => *sel = (*sel + 10).min(last),
+                    KeyCode::Home => *sel = 0,
+                    KeyCode::End => *sel = last,
+                    KeyCode::Backspace | KeyCode::Char(_) if !ctrl => {
+                        if let KeyCode::Char(c) = k.code {
+                            query.push(c);
+                        } else {
+                            query.pop();
+                        }
+                        *hits = theme::search(query);
+                        *sel = hits.iter().position(|&i| i == self.theme_idx).unwrap_or(0);
+                    }
+                    _ => {}
+                }
+                // live preview
+                if let Some(&i) = hits.get(*sel) {
+                    self.theme_idx = i;
+                }
+            }
             Mode::Normal => self.on_normal_key(k),
         }
     }
@@ -383,7 +420,9 @@ impl App {
                 self.flash(if self.hide_kthreads { "kernel threads hidden" } else { "kernel threads shown" });
                 self.rebuild();
             }
-            KeyCode::Char('T') => self.theme_idx = (self.theme_idx + 1) % THEMES.len(),
+            KeyCode::Char('T') => {
+                self.mode = Mode::Themes { query: String::new(), hits: theme::search(""), sel: self.theme_idx, prev: self.theme_idx };
+            }
             KeyCode::Char('+') | KeyCode::Char('=') => {
                 self.interval = (self.interval + Duration::from_millis(250)).min(Duration::from_secs(10));
                 self.flash(format!("refresh {} ms", self.interval.as_millis()));
@@ -399,6 +438,14 @@ impl App {
     }
 
     pub fn on_mouse(&mut self, m: MouseEvent) {
+        if matches!(self.mode, Mode::Themes { .. }) {
+            match m.kind {
+                MouseEventKind::ScrollUp => self.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+                MouseEventKind::ScrollDown => self.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+                _ => {}
+            }
+            return;
+        }
         if !matches!(self.mode, Mode::Normal) {
             return;
         }
@@ -438,4 +485,38 @@ fn contains_ci(hay: &str, needle_lc: &str) -> bool {
         return false;
     }
     h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(a: &mut App, code: KeyCode) {
+        a.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn theme_picker_previews_restores_and_keeps() {
+        let mut a = App::new(Duration::from_secs(1), 0, false);
+        press(&mut a, KeyCode::Char('T'));
+        press(&mut a, KeyCode::Up);
+        assert_eq!(a.theme_idx, 0);
+        press(&mut a, KeyCode::Down);
+        assert_eq!(a.theme_idx, 1);
+        press(&mut a, KeyCode::Esc);
+        assert_eq!(a.theme_idx, 0);
+
+        press(&mut a, KeyCode::Char('T'));
+        for c in "solarized zzz".chars() {
+            press(&mut a, KeyCode::Char(c));
+        }
+        press(&mut a, KeyCode::Down); // no matches: must not panic or change the theme
+        for _ in 0..4 {
+            press(&mut a, KeyCode::Backspace);
+        }
+        press(&mut a, KeyCode::End);
+        press(&mut a, KeyCode::Enter);
+        assert!(matches!(a.mode, Mode::Normal));
+        assert!(a.theme().name.contains("solarized"));
+    }
 }
