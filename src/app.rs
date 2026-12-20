@@ -1,7 +1,9 @@
 use crate::collect::{FastMap, Proc, System};
+use crate::config;
 use crate::theme::{self, Theme};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,6 +89,8 @@ pub struct App {
     pub msg: Option<(String, Instant)>,
     pub quit: bool,
     pub mouse: bool,
+    /// Where the picked theme is saved; `None` in tests and headless modes.
+    pub config: Option<PathBuf>,
     // hit-testing data recorded by the renderer
     pub list_area: Rect,
     pub header_cols: Vec<(u16, u16, SortKey)>,
@@ -111,6 +115,7 @@ impl App {
             msg: None,
             quit: false,
             mouse,
+            config: None,
             list_area: Rect::default(),
             header_cols: Vec::new(),
         };
@@ -344,7 +349,13 @@ impl App {
                     }
                     KeyCode::Enter => {
                         self.mode = Mode::Normal;
-                        self.flash(format!("theme {0} (keep it with --theme {0})", theme::name(self.theme_idx)));
+                        let name = theme::name(self.theme_idx);
+                        let saved = self.config.as_deref().map(|p| config::save_theme(p, name));
+                        self.flash(match saved {
+                            Some(Ok(())) => format!("theme {name} saved"),
+                            Some(Err(e)) => format!("theme {name} not saved: {e}"),
+                            None => format!("theme {name}"),
+                        });
                         return;
                     }
                     KeyCode::Up => *sel = sel.saturating_sub(1),

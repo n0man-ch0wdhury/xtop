@@ -56,7 +56,7 @@ Delete that file if you need a binary you can copy to other CPUs.
 | Enter | process details |
 | Space | pause updates |
 | `+` `-` | slower / faster refresh |
-| `T` | theme picker: type to search, Up Down to preview, Enter keeps it, Esc cancels |
+| `T` | theme picker: type to search, Up Down to preview, Enter saves it, Esc cancels |
 | `K` | show or hide kernel threads |
 | `?` | help |
 | `q` or Ctrl-C | quit |
@@ -86,11 +86,23 @@ xtop --list-themes | grep solarized
 xtop --theme dracula
 ```
 
-The theme is not saved between runs. To keep one, add `alias xtop='xtop --theme dracula'` to your
-shell configuration.
+Press `T` in xtop to browse them. Enter saves the theme to `~/.xtop/config`, so it is used next time.
 
 theme.sh is MIT licensed (see `themes/LICENSE-theme.sh`). Each palette belongs to its author; theme.sh
 keeps a [partial list of credits](https://github.com/lemnos/theme.sh/blob/master/CREDITS.md).
+
+## Config file
+
+xtop reads `~/.xtop/config` at startup. Picking a theme creates it, or you can write it yourself:
+
+```
+theme = dracula
+delay = 1000     # refresh interval in milliseconds, minimum 250
+tree = false     # start in tree view
+mouse = true     # capture the mouse
+```
+
+Command-line options override the file. Only the theme is saved by xtop itself.
 
 ## Why it is fast
 
@@ -136,6 +148,10 @@ checked), discrete or multiple AMD GPUs, and AMD GPU usage under heavy load.
 
 - Linux only for now. macOS and BSD would need new collectors.
 - No per-process disk or network I/O, and no Intel GPU support.
-- Settings are not saved between runs; use the command-line options.
-- Possible next steps: profile-guided optimization (PGO), a config file, per-process I/O from
+- Only the theme is saved automatically; other settings are edited in the config file.
+- Possible next steps: profile-guided optimization (PGO), per-process I/O from
   `/proc/<pid>/io`, a container-aware mode.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The bundled palettes are covered in [Themes](#themes).

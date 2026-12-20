@@ -1,5 +1,6 @@
 mod app;
 mod collect;
+mod config;
 mod theme;
 mod ui;
 
@@ -28,6 +29,8 @@ OPTIONS:
       --bench <N>        run N refresh+render cycles headless and print timings
   -h, --help             show this help
   -V, --version          show the version
+
+Settings are read from ~/.xtop/config; options given here override them.
 ";
 
 struct Opts {
@@ -38,10 +41,28 @@ struct Opts {
     snapshot: Option<(u16, u16)>,
     keys: String,
     bench: Option<u32>,
+    warning: Option<String>,
 }
 
 fn parse_args() -> Opts {
-    let mut o = Opts { delay: 1000, theme: 0, tree: false, mouse: true, snapshot: None, keys: String::new(), bench: None };
+    let (cfg, mut warnings) = config::path().map(|p| config::load(&p)).unwrap_or_default();
+    let theme = cfg.theme.as_deref().and_then(|n| {
+        let i = theme::theme_by_name(n);
+        if i.is_none() {
+            warnings.push(format!("config: unknown theme '{n}'"));
+        }
+        i
+    });
+    let mut o = Opts {
+        delay: cfg.delay.unwrap_or(1000).max(250),
+        theme: theme.unwrap_or(0),
+        tree: cfg.tree.unwrap_or(false),
+        mouse: cfg.mouse.unwrap_or(true),
+        snapshot: None,
+        keys: String::new(),
+        bench: None,
+        warning: warnings.into_iter().next(),
+    };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -91,12 +112,18 @@ fn main() -> io::Result<()> {
     let o = parse_args();
     let mut app = App::new(Duration::from_millis(o.delay), o.theme, o.mouse);
     app.tree = o.tree;
+    if let Some(w) = o.warning {
+        app.flash(w);
+    }
     if let Some(n) = o.bench {
         return bench(&mut app, n);
     }
     match o.snapshot {
         Some((w, h)) => snapshot(&mut app, w, h, &o.keys),
-        None => run_tui(&mut app),
+        None => {
+            app.config = config::path();
+            run_tui(&mut app)
+        }
     }
 }
 
