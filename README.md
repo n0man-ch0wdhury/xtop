@@ -24,13 +24,20 @@ useful parts of `top`, `htop`, `ptop` and `btop++` in one small binary.
 
 ## Install
 
-Install system-wide, for all users (needs git, a C linker and Rust 1.88 or newer):
+Install for all users, to `/usr/local/bin`:
 
 ```sh
-git clone https://github.com/n0man-ch0wdhury/xtop.git && cd xtop && cargo build --release --locked && sudo /usr/bin/install -Dm755 target/release/xtop /usr/local/bin/xtop
+curl -fsSL https://raw.githubusercontent.com/n0man-ch0wdhury/xtop/main/install.sh | sh
 ```
 
-Only the final copy uses `sudo`. To uninstall: `sudo rm /usr/local/bin/xtop`.
+It builds from source, so it needs curl, tar, a C compiler and Rust 1.88 or newer. Only the final copy
+uses `sudo`. Run it again to update, and remove xtop with `sudo rm /usr/local/bin/xtop`.
+
+To install without `sudo`, choose a folder you own:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/n0man-ch0wdhury/xtop/main/install.sh | XTOP_BIN_DIR="$HOME/.local/bin" sh
+```
 
 Or build and run it from a checkout without installing:
 
