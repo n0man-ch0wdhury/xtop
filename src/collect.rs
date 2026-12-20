@@ -1,0 +1,964 @@
+//! Zero-dependency Linux collectors. Everything is parsed straight from /proc and
+//! /sys with reused buffers so a refresh costs a few hundred microseconds.
+
+use std::collections::VecDeque;
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+pub const HIST: usize = 512;
+
+// ---------------------------------------------------------------- utilities
+
+/// Cheap multiplicative hasher: pids are already well distributed integers.
+#[derive(Default)]
+pub struct IdHasher(u64);
+impl Hasher for IdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+pub type FastMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<IdHasher>>;
+
+#[derive(Clone, Default)]
+pub struct Hist {
+    pub v: VecDeque<f32>,
+}
+impl Hist {
+    pub fn push(&mut self, x: f32) {
+        if self.v.len() >= HIST {
+            self.v.pop_front();
+        }
+        self.v.push_back(x);
+    }
+    pub fn max(&self) -> f32 {
+        self.v.iter().copied().fold(0.0, f32::max)
+    }
+}
+
+#[inline]
+fn read_into(path: &str, buf: &mut Vec<u8>) -> bool {
+    buf.clear();
+    match File::open(path) {
+        Ok(mut f) => f.read_to_end(buf).is_ok(),
+        Err(_) => false,
+    }
+}
+
+fn read_string(path: &str) -> Option<String> {
+    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+}
+
+#[inline]
+fn parse_u64(s: &[u8]) -> u64 {
+    let mut n = 0u64;
+    for &b in s {
+        if b.is_ascii_digit() {
+            n = n.wrapping_mul(10).wrapping_add((b - b'0') as u64);
+        } else {
+            break;
+        }
+    }
+    n
+}
+
+#[inline]
+fn parse_i64(s: &[u8]) -> i64 {
+    match s.strip_prefix(b"-") {
+        Some(r) => -(parse_u64(r) as i64),
+        None => parse_u64(s) as i64,
+    }
+}
+
+#[inline]
+fn fields(buf: &[u8]) -> impl Iterator<Item = &[u8]> {
+    buf.split(|b| b.is_ascii_whitespace()).filter(|s| !s.is_empty())
+}
+
+pub fn clk_tck() -> f64 {
+    let v = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if v > 0 { v as f64 } else { 100.0 }
+}
+
+pub fn page_size() -> u64 {
+    let v = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if v > 0 { v as u64 } else { 4096 }
+}
+
+// ---------------------------------------------------------------------- CPU
+
+#[derive(Default)]
+pub struct CpuStat {
+    pub model: String,
+    pub ncpu: usize,
+    pub total: f32,
+    pub user: f32,
+    pub system: f32,
+    pub iowait: f32,
+    pub cores: Vec<f32>,
+    pub freq_mhz: Vec<u32>,
+    pub hist: Hist,
+    pub load: [f32; 3],
+    pub uptime: f64,
+    prev: Vec<[u64; 8]>,
+}
+
+impl CpuStat {
+    fn init(&mut self, buf: &mut Vec<u8>) {
+        if read_into("/proc/cpuinfo", buf) {
+            let text = String::from_utf8_lossy(buf);
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("model name") {
+                    self.model = rest.trim_start_matches([' ', '\t', ':']).trim().to_string();
+                    break;
+                }
+            }
+            if self.model.is_empty() {
+                for line in text.lines() {
+                    if let Some(rest) = line.strip_prefix("Hardware") {
+                        self.model = rest.trim_start_matches([' ', '\t', ':']).trim().to_string();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn update(&mut self, buf: &mut Vec<u8>) {
+        if !read_into("/proc/stat", buf) {
+            return;
+        }
+        let mut idx = 0usize;
+        for line in buf.split(|&b| b == b'\n') {
+            if !line.starts_with(b"cpu") {
+                if idx > 0 {
+                    break;
+                }
+                continue;
+            }
+            let mut it = fields(line);
+            it.next();
+            let mut cur = [0u64; 8];
+            for slot in cur.iter_mut() {
+                match it.next() {
+                    Some(t) => *slot = parse_u64(t),
+                    None => break,
+                }
+            }
+            if self.prev.len() <= idx {
+                self.prev.resize(idx + 1, [0; 8]);
+            }
+            let p = self.prev[idx];
+            let d: Vec2 = Vec2::new(cur, p);
+            if idx == 0 {
+                self.total = d.busy_pct();
+                self.user = d.pct(&[0, 1]);
+                self.system = d.pct(&[2, 5, 6]);
+                self.iowait = d.pct(&[4]);
+            } else {
+                if self.cores.len() < idx {
+                    self.cores.resize(idx, 0.0);
+                }
+                self.cores[idx - 1] = d.busy_pct();
+            }
+            self.prev[idx] = cur;
+            idx += 1;
+        }
+        self.ncpu = idx.saturating_sub(1).max(1);
+        self.cores.truncate(self.ncpu);
+        self.hist.push(self.total);
+    }
+
+    fn update_load(&mut self, buf: &mut Vec<u8>) {
+        if read_into("/proc/loadavg", buf) {
+            let s = String::from_utf8_lossy(buf);
+            for (i, t) in s.split_whitespace().take(3).enumerate() {
+                self.load[i] = t.parse().unwrap_or(0.0);
+            }
+        }
+        if read_into("/proc/uptime", buf) {
+            let s = String::from_utf8_lossy(buf);
+            if let Some(t) = s.split_whitespace().next() {
+                self.uptime = t.parse().unwrap_or(0.0);
+            }
+        }
+    }
+
+    fn update_freq(&mut self, path: &mut String, buf: &mut Vec<u8>) {
+        self.freq_mhz.resize(self.ncpu, 0);
+        for i in 0..self.ncpu {
+            path.clear();
+            let _ = write!(path, "/sys/devices/system/cpu/cpu{i}/cpufreq/scaling_cur_freq");
+            if read_into(path, buf) {
+                self.freq_mhz[i] = (parse_u64(buf) / 1000) as u32;
+            }
+        }
+    }
+
+    pub fn avg_freq_mhz(&self) -> Option<u32> {
+        let v: Vec<u32> = self.freq_mhz.iter().copied().filter(|&f| f > 0).collect();
+        if v.is_empty() { None } else { Some(v.iter().sum::<u32>() / v.len() as u32) }
+    }
+}
+
+struct Vec2 {
+    cur: [u64; 8],
+    prev: [u64; 8],
+}
+impl Vec2 {
+    fn new(cur: [u64; 8], prev: [u64; 8]) -> Self {
+        Self { cur, prev }
+    }
+    #[inline]
+    fn d(&self, i: usize) -> u64 {
+        self.cur[i].saturating_sub(self.prev[i])
+    }
+    fn total(&self) -> u64 {
+        (0..8).map(|i| self.d(i)).sum()
+    }
+    fn pct(&self, idx: &[usize]) -> f32 {
+        let t = self.total();
+        if t == 0 {
+            return 0.0;
+        }
+        idx.iter().map(|&i| self.d(i)).sum::<u64>() as f32 * 100.0 / t as f32
+    }
+    fn busy_pct(&self) -> f32 {
+        let t = self.total();
+        if t == 0 {
+            return 0.0;
+        }
+        let idle = self.d(3) + self.d(4);
+        (t - idle.min(t)) as f32 * 100.0 / t as f32
+    }
+}
+
+// ------------------------------------------------------------------- memory
+
+#[derive(Default)]
+pub struct MemStat {
+    pub total: u64,
+    pub free: u64,
+    pub avail: u64,
+    pub buffers: u64,
+    pub cached: u64,
+    pub swap_total: u64,
+    pub swap_free: u64,
+    pub hist: Hist,
+    pub swap_hist: Hist,
+}
+
+impl MemStat {
+    pub fn used(&self) -> u64 {
+        self.total.saturating_sub(self.avail)
+    }
+    pub fn swap_used(&self) -> u64 {
+        self.swap_total.saturating_sub(self.swap_free)
+    }
+    fn update(&mut self, buf: &mut Vec<u8>) {
+        if !read_into("/proc/meminfo", buf) {
+            return;
+        }
+        let (mut sreclaim, mut shmem) = (0u64, 0u64);
+        for line in buf.split(|&b| b == b'\n') {
+            let Some(colon) = line.iter().position(|&b| b == b':') else { continue };
+            let key = &line[..colon];
+            let val = fields(&line[colon + 1..]).next().map(parse_u64).unwrap_or(0) * 1024;
+            match key {
+                b"MemTotal" => self.total = val,
+                b"MemFree" => self.free = val,
+                b"MemAvailable" => self.avail = val,
+                b"Buffers" => self.buffers = val,
+                b"Cached" => self.cached = val,
+                b"SReclaimable" => sreclaim = val,
+                b"Shmem" => shmem = val,
+                b"SwapTotal" => self.swap_total = val,
+                b"SwapFree" => self.swap_free = val,
+                _ => {}
+            }
+        }
+        self.cached = (self.cached + sreclaim).saturating_sub(shmem);
+        let t = self.total.max(1) as f32;
+        self.hist.push(self.used() as f32 * 100.0 / t);
+        if self.swap_total > 0 {
+            self.swap_hist.push(self.swap_used() as f32 * 100.0 / self.swap_total as f32);
+        }
+    }
+}
+
+// -------------------------------------------------------------------- disks
+
+#[derive(Clone)]
+pub struct Mount {
+    pub dev: String,
+    pub mp: String,
+    pub total: u64,
+    pub used: u64,
+}
+
+pub struct DiskIo {
+    pub name: String,
+    prev_r: u64,
+    prev_w: u64,
+    pub r_rate: f64,
+    pub w_rate: f64,
+}
+
+#[derive(Default)]
+pub struct DiskStat {
+    pub mounts: Vec<Mount>,
+    pub io: Vec<DiskIo>,
+    pub r_rate: f64,
+    pub w_rate: f64,
+    pub r_hist: Hist,
+    pub w_hist: Hist,
+    seen: bool,
+}
+
+const REAL_FS: &[&str] = &[
+    "ext4", "ext3", "ext2", "xfs", "btrfs", "vfat", "exfat", "f2fs", "ntfs", "ntfs3", "zfs",
+    "fuseblk", "reiserfs", "jfs", "bcachefs", "apfs", "hfsplus",
+];
+
+impl DiskStat {
+    fn update_mounts(&mut self, buf: &mut Vec<u8>) {
+        if !read_into("/proc/mounts", buf) {
+            return;
+        }
+        let text = String::from_utf8_lossy(buf);
+        let mut out: Vec<Mount> = Vec::new();
+        for line in text.lines() {
+            let mut it = line.split_whitespace();
+            let (Some(dev), Some(mp), Some(fs)) = (it.next(), it.next(), it.next()) else { continue };
+            let root_overlay = fs == "overlay" && mp == "/";
+            if !REAL_FS.contains(&fs) && !root_overlay {
+                continue;
+            }
+            if out.iter().any(|m| m.dev == dev && dev.starts_with('/')) {
+                continue;
+            }
+            let mp = mp.replace("\\040", " ");
+            let Ok(c) = std::ffi::CString::new(mp.clone()) else { continue };
+            let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+            if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+                continue;
+            }
+            let frsize = st.f_frsize as u64;
+            let total = st.f_blocks as u64 * frsize;
+            if total == 0 {
+                continue;
+            }
+            let free = st.f_bfree as u64 * frsize;
+            out.push(Mount {
+                dev: dev.rsplit('/').next().unwrap_or(dev).to_string(),
+                mp,
+                total,
+                used: total.saturating_sub(free),
+            });
+        }
+        out.sort_by(|a, b| a.mp.len().cmp(&b.mp.len()).then(a.mp.cmp(&b.mp)));
+        self.mounts = out;
+    }
+
+    fn update_io(&mut self, buf: &mut Vec<u8>, dt: f64) {
+        if !read_into("/proc/diskstats", buf) {
+            return;
+        }
+        let first = !self.seen;
+        self.seen = true;
+        let (mut tr, mut tw) = (0.0, 0.0);
+        for line in buf.split(|&b| b == b'\n') {
+            let mut it = fields(line);
+            let (_, _, Some(name)) = (it.next(), it.next(), it.next()) else { continue };
+            let name = String::from_utf8_lossy(name).into_owned();
+            if name.starts_with("loop") || name.starts_with("ram") || name.starts_with("zram") {
+                continue;
+            }
+            let rest: Vec<&[u8]> = it.collect();
+            if rest.len() < 7 {
+                continue;
+            }
+            let rb = parse_u64(rest[2]) * 512;
+            let wb = parse_u64(rest[6]) * 512;
+            let slot = match self.io.iter().position(|d| d.name == name) {
+                Some(i) => i,
+                None => {
+                    if !std::path::Path::new("/sys/block").join(&name).exists() {
+                        continue; // partition, not a whole device
+                    }
+                    self.io.push(DiskIo { name, prev_r: rb, prev_w: wb, r_rate: 0.0, w_rate: 0.0 });
+                    self.io.len() - 1
+                }
+            };
+            let d = &mut self.io[slot];
+            if !first {
+                d.r_rate = rb.saturating_sub(d.prev_r) as f64 / dt;
+                d.w_rate = wb.saturating_sub(d.prev_w) as f64 / dt;
+            }
+            d.prev_r = rb;
+            d.prev_w = wb;
+            tr += d.r_rate;
+            tw += d.w_rate;
+        }
+        self.r_rate = tr;
+        self.w_rate = tw;
+        self.r_hist.push(tr as f32);
+        self.w_hist.push(tw as f32);
+    }
+}
+
+// ------------------------------------------------------------------ network
+
+pub struct Iface {
+    pub name: String,
+    prev_rx: u64,
+    prev_tx: u64,
+    pub rx: u64,
+    pub tx: u64,
+    pub rx_rate: f64,
+    pub tx_rate: f64,
+}
+
+#[derive(Default)]
+pub struct NetStat {
+    pub ifaces: Vec<Iface>,
+    pub rx_rate: f64,
+    pub tx_rate: f64,
+    pub rx_total: u64,
+    pub tx_total: u64,
+    pub rx_hist: Hist,
+    pub tx_hist: Hist,
+    seen: bool,
+}
+
+impl NetStat {
+    fn update(&mut self, buf: &mut Vec<u8>, dt: f64) {
+        if !read_into("/proc/net/dev", buf) {
+            return;
+        }
+        let first = !self.seen;
+        self.seen = true;
+        let (mut rr, mut tr, mut rt, mut tt) = (0.0, 0.0, 0u64, 0u64);
+        for line in buf.split(|&b| b == b'\n').skip(2) {
+            let Some(colon) = line.iter().position(|&b| b == b':') else { continue };
+            let name = String::from_utf8_lossy(&line[..colon]).trim().to_string();
+            if name == "lo" {
+                continue;
+            }
+            let f: Vec<&[u8]> = fields(&line[colon + 1..]).collect();
+            if f.len() < 9 {
+                continue;
+            }
+            let (rx, tx) = (parse_u64(f[0]), parse_u64(f[8]));
+            let slot = match self.ifaces.iter().position(|i| i.name == name) {
+                Some(i) => i,
+                None => {
+                    self.ifaces.push(Iface { name, prev_rx: rx, prev_tx: tx, rx, tx, rx_rate: 0.0, tx_rate: 0.0 });
+                    self.ifaces.len() - 1
+                }
+            };
+            let i = &mut self.ifaces[slot];
+            if !first {
+                i.rx_rate = rx.saturating_sub(i.prev_rx) as f64 / dt;
+                i.tx_rate = tx.saturating_sub(i.prev_tx) as f64 / dt;
+            }
+            i.prev_rx = rx;
+            i.prev_tx = tx;
+            i.rx = rx;
+            i.tx = tx;
+            rr += i.rx_rate;
+            tr += i.tx_rate;
+            rt += rx;
+            tt += tx;
+        }
+        self.rx_rate = rr;
+        self.tx_rate = tr;
+        self.rx_total = rt;
+        self.tx_total = tt;
+        self.rx_hist.push(rr as f32);
+        self.tx_hist.push(tr as f32);
+    }
+}
+
+// ------------------------------------------------- sensors, battery and GPUs
+
+pub struct Sensor {
+    pub label: String,
+    pub chip: String,
+    path: String,
+    pub temp: f32,
+}
+
+#[derive(Default)]
+pub struct Battery {
+    pub present: bool,
+    pub pct: u8,
+    pub charging: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct Gpu {
+    pub name: String,
+    pub util: f32,
+    pub mem_used: u64,
+    pub mem_total: u64,
+    pub temp: Option<f32>,
+    pub power: Option<f32>,
+}
+
+#[derive(Default)]
+pub struct HwStat {
+    pub sensors: Vec<Sensor>,
+    pub battery: Battery,
+    pub gpus: Vec<Gpu>,
+    pub gpu_hist: Vec<Hist>,
+    amd: Vec<String>,
+    nv: Arc<Mutex<Vec<Gpu>>>,
+}
+
+impl HwStat {
+    fn init(&mut self) {
+        // hwmon temperature inputs
+        if let Ok(rd) = fs::read_dir("/sys/class/hwmon") {
+            let mut dirs: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+            dirs.sort();
+            for d in dirs {
+                let chip = read_string(&format!("{}/name", d.display())).unwrap_or_default();
+                for n in 1..=12 {
+                    let input = format!("{}/temp{n}_input", d.display());
+                    if !std::path::Path::new(&input).exists() {
+                        continue;
+                    }
+                    let label = read_string(&format!("{}/temp{n}_label", d.display()))
+                        .unwrap_or_else(|| format!("{chip} {n}"));
+                    if self.sensors.len() < 24 {
+                        self.sensors.push(Sensor { label, chip: chip.clone(), path: input, temp: 0.0 });
+                    }
+                }
+            }
+        }
+        if self.sensors.is_empty() {
+            for n in 0..8 {
+                let p = format!("/sys/class/thermal/thermal_zone{n}/temp");
+                if std::path::Path::new(&p).exists() {
+                    let label = read_string(&format!("/sys/class/thermal/thermal_zone{n}/type"))
+                        .unwrap_or_else(|| format!("zone{n}"));
+                    self.sensors.push(Sensor { chip: label.clone(), label, path: p, temp: 0.0 });
+                }
+            }
+        }
+        // AMD GPUs via sysfs
+        if let Ok(rd) = fs::read_dir("/sys/class/drm") {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with("card") && !name.contains('-') {
+                    let dev = format!("/sys/class/drm/{name}/device");
+                    if read_string(&format!("{dev}/vendor")).as_deref() == Some("0x1002")
+                        && std::path::Path::new(&format!("{dev}/gpu_busy_percent")).exists()
+                    {
+                        self.amd.push(dev);
+                    }
+                }
+            }
+        }
+        // NVIDIA via nvidia-smi on a background thread (polled every 2 s)
+        let shared = self.nv.clone();
+        std::thread::spawn(move || {
+            loop {
+                let out = std::process::Command::new("nvidia-smi")
+                    .args([
+                        "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
+                        "--format=csv,noheader,nounits",
+                    ])
+                    .output();
+                let Ok(out) = out else { return };
+                if !out.status.success() {
+                    return;
+                }
+                let text = String::from_utf8_lossy(&out.stdout);
+                let gpus: Vec<Gpu> = text
+                    .lines()
+                    .filter_map(|l| {
+                        let f: Vec<&str> = l.split(',').map(str::trim).collect();
+                        if f.len() < 6 {
+                            return None;
+                        }
+                        Some(Gpu {
+                            name: f[0].to_string(),
+                            util: f[1].parse().unwrap_or(0.0),
+                            mem_used: f[2].parse::<u64>().unwrap_or(0) << 20,
+                            mem_total: f[3].parse::<u64>().unwrap_or(0) << 20,
+                            temp: f[4].parse().ok(),
+                            power: f[5].parse().ok(),
+                        })
+                    })
+                    .collect();
+                if let Ok(mut g) = shared.lock() {
+                    *g = gpus;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
+    }
+
+    fn update_sensors(&mut self, buf: &mut Vec<u8>) {
+        for s in &mut self.sensors {
+            if read_into(&s.path, buf) {
+                s.temp = parse_i64(buf.trim_ascii()) as f32 / 1000.0;
+            }
+        }
+    }
+
+    pub fn cpu_temp(&self) -> Option<f32> {
+        const CHIPS: [&str; 6] = ["coretemp", "k10temp", "zenpower", "cpu_thermal", "x86_pkg_temp", "cpu-thermal"];
+        self.sensors
+            .iter()
+            .find(|s| CHIPS.contains(&s.chip.as_str()) && (s.label.contains("Package") || s.label.contains("Tctl") || s.label.contains("Tdie")))
+            .or_else(|| self.sensors.iter().find(|s| CHIPS.contains(&s.chip.as_str())))
+            .or_else(|| self.sensors.first())
+            .map(|s| s.temp)
+    }
+
+    fn update_battery(&mut self) {
+        let Ok(rd) = fs::read_dir("/sys/class/power_supply") else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            let p = p.display();
+            if read_string(&format!("{p}/type")).as_deref() == Some("Battery") {
+                self.battery.present = true;
+                self.battery.pct = read_string(&format!("{p}/capacity")).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let st = read_string(&format!("{p}/status")).unwrap_or_default();
+                self.battery.charging = st == "Charging" || st == "Full";
+                return;
+            }
+        }
+        self.battery.present = false;
+    }
+
+    fn update_gpus(&mut self) {
+        let mut v: Vec<Gpu> = Vec::new();
+        for dev in &self.amd {
+            let util = read_string(&format!("{dev}/gpu_busy_percent")).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            let used = read_string(&format!("{dev}/mem_info_vram_used")).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let total = read_string(&format!("{dev}/mem_info_vram_total")).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let temp = fs::read_dir(format!("{dev}/hwmon"))
+                .ok()
+                .and_then(|mut r| r.next())
+                .and_then(|e| e.ok())
+                .and_then(|e| read_string(&format!("{}/temp1_input", e.path().display())))
+                .and_then(|s| s.parse::<f32>().ok())
+                .map(|t| t / 1000.0);
+            v.push(Gpu { name: "AMD GPU".into(), util, mem_used: used, mem_total: total, temp, power: None });
+        }
+        if let Ok(g) = self.nv.lock() {
+            v.extend(g.iter().cloned());
+        }
+        if self.gpu_hist.len() < v.len() {
+            self.gpu_hist.resize(v.len(), Hist::default());
+        }
+        for (i, g) in v.iter().enumerate() {
+            self.gpu_hist[i].push(g.util);
+        }
+        self.gpus = v;
+    }
+}
+
+// ---------------------------------------------------------------- processes
+
+pub struct Proc {
+    pub pid: u32,
+    pub ppid: u32,
+    pub uid: u32,
+    pub name: String,
+    pub cmd: String,
+    pub state: u8,
+    pub nice: i32,
+    pub pri: i32,
+    pub threads: u32,
+    pub virt: u64,
+    pub rss: u64,
+    pub ticks: u64,
+    pub start: u64,
+    pub cpu: f32,
+    pub mem: f32,
+    prev_ticks: u64,
+    epoch: u32,
+}
+
+#[derive(Default)]
+pub struct ProcStat {
+    pub map: FastMap<u32, Proc>,
+    pub users: FastMap<u32, String>,
+    pub total_threads: u32,
+    pub running: u32,
+    epoch: u32,
+    page: u64,
+    tck: f64,
+}
+
+impl ProcStat {
+    fn init(&mut self, buf: &mut Vec<u8>) {
+        self.page = page_size();
+        self.tck = clk_tck();
+        if read_into("/etc/passwd", buf) {
+            for line in String::from_utf8_lossy(buf).lines() {
+                let mut it = line.split(':');
+                if let (Some(name), _, Some(uid)) = (it.next(), it.next(), it.next()) {
+                    if let Ok(uid) = uid.parse::<u32>() {
+                        self.users.entry(uid).or_insert_with(|| name.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn user(&self, uid: u32) -> std::borrow::Cow<'_, str> {
+        match self.users.get(&uid) {
+            Some(s) => std::borrow::Cow::Borrowed(s),
+            None => std::borrow::Cow::Owned(uid.to_string()),
+        }
+    }
+
+    fn update(&mut self, buf: &mut Vec<u8>, path: &mut String, mem_total: u64, dt: f64) {
+        self.epoch = self.epoch.wrapping_add(1);
+        let epoch = self.epoch;
+        let Ok(rd) = fs::read_dir("/proc") else { return };
+        let tick_scale = 100.0 / (self.tck * dt) as f32;
+        let (page, mt) = (self.page, mem_total.max(1) as f32);
+        let (mut threads, mut running) = (0u32, 0u32);
+        let mut cbuf: Vec<u8> = Vec::with_capacity(4096);
+
+        for ent in rd.flatten() {
+            let nb = ent.file_name();
+            let nb = nb.as_bytes();
+            if nb.is_empty() || !nb[0].is_ascii_digit() {
+                continue;
+            }
+            let pid = parse_u64(nb) as u32;
+            path.clear();
+            let _ = write!(path, "/proc/{pid}/stat");
+            if !read_into(path, buf) {
+                continue;
+            }
+            let (Some(lp), Some(rp)) = (buf.iter().position(|&b| b == b'('), buf.iter().rposition(|&b| b == b')')) else {
+                continue;
+            };
+            if rp + 2 >= buf.len() {
+                continue;
+            }
+            let comm = &buf[lp + 1..rp];
+            let mut f = fields(&buf[rp + 2..]);
+            let state = f.next().and_then(|s| s.first().copied()).unwrap_or(b'?');
+            let ppid = f.next().map(parse_u64).unwrap_or(0) as u32;
+            let mut f = f.skip(9); // pgrp session tty tpgid flags minflt cminflt majflt cmajflt
+            let utime = f.next().map(parse_u64).unwrap_or(0);
+            let stime = f.next().map(parse_u64).unwrap_or(0);
+            let mut f = f.skip(2); // cutime cstime
+            let pri = f.next().map(parse_i64).unwrap_or(0) as i32;
+            let nice = f.next().map(parse_i64).unwrap_or(0) as i32;
+            let nthr = f.next().map(parse_u64).unwrap_or(1) as u32;
+            let mut f = f.skip(1); // itrealvalue
+            let start = f.next().map(parse_u64).unwrap_or(0);
+            let virt = f.next().map(parse_u64).unwrap_or(0);
+            let rss = f.next().map(parse_u64).unwrap_or(0) * page;
+            let ticks = utime + stime;
+
+            threads += nthr;
+            if state == b'R' {
+                running += 1;
+            }
+
+            match self.map.get_mut(&pid) {
+                Some(p) if p.start == start => {
+                    p.cpu = ticks.saturating_sub(p.prev_ticks) as f32 * tick_scale;
+                    p.prev_ticks = ticks;
+                    p.ticks = ticks;
+                    p.ppid = ppid;
+                    p.state = state;
+                    p.nice = nice;
+                    p.pri = pri;
+                    p.threads = nthr;
+                    p.virt = virt;
+                    p.rss = rss;
+                    p.mem = rss as f32 * 100.0 / mt;
+                    p.epoch = epoch;
+                    if p.name.as_bytes() != comm {
+                        p.name = String::from_utf8_lossy(comm).into_owned();
+                    }
+                    if p.cmd.is_empty() {
+                        p.cmd = read_cmdline(path, pid, &mut cbuf);
+                    }
+                }
+                _ => {
+                    // New process (or recycled pid): resolve owner and command line once.
+                    path.clear();
+                    let _ = write!(path, "/proc/{pid}");
+                    let uid = fs::metadata(&*path).map(|m| m.uid()).unwrap_or(0);
+                    let name = String::from_utf8_lossy(comm).into_owned();
+                    let cmd = read_cmdline(path, pid, &mut cbuf);
+                    self.map.insert(
+                        pid,
+                        Proc {
+                            pid, ppid, uid, name, cmd, state, nice, pri, threads: nthr, virt, rss, ticks, start,
+                            cpu: 0.0,
+                            mem: rss as f32 * 100.0 / mt,
+                            prev_ticks: ticks,
+                            epoch,
+                        },
+                    );
+                }
+            }
+        }
+        self.map.retain(|_, p| p.epoch == epoch);
+        self.total_threads = threads;
+        self.running = running;
+    }
+}
+
+fn read_cmdline(path: &mut String, pid: u32, buf: &mut Vec<u8>) -> String {
+    path.clear();
+    let _ = write!(path, "/proc/{pid}/cmdline");
+    if !read_into(path, buf) || buf.is_empty() {
+        return String::new();
+    }
+    while buf.last() == Some(&0) {
+        buf.pop();
+    }
+    for b in buf.iter_mut() {
+        if *b == 0 {
+            *b = b' ';
+        }
+    }
+    String::from_utf8_lossy(buf).into_owned()
+}
+
+// ------------------------------------------------------------------- system
+
+pub struct System {
+    pub host: String,
+    pub kernel: String,
+    pub cpu: CpuStat,
+    pub mem: MemStat,
+    pub disk: DiskStat,
+    pub net: NetStat,
+    pub hw: HwStat,
+    pub procs: ProcStat,
+    buf: Vec<u8>,
+    path: String,
+    last: Instant,
+    tick: u64,
+}
+
+impl System {
+    pub fn new() -> Self {
+        let mut s = System {
+            host: read_string("/proc/sys/kernel/hostname").unwrap_or_default(),
+            kernel: read_string("/proc/sys/kernel/osrelease").unwrap_or_default(),
+            cpu: CpuStat::default(),
+            mem: MemStat::default(),
+            disk: DiskStat::default(),
+            net: NetStat::default(),
+            hw: HwStat::default(),
+            procs: ProcStat::default(),
+            buf: Vec::with_capacity(64 * 1024),
+            path: String::with_capacity(64),
+            last: Instant::now(),
+            tick: 0,
+        };
+        let mut buf = std::mem::take(&mut s.buf);
+        s.cpu.init(&mut buf);
+        s.procs.init(&mut buf);
+        s.buf = buf;
+        s.hw.init();
+        s.refresh();
+        s
+    }
+
+    pub fn refresh(&mut self) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last).as_secs_f64().max(0.001);
+        self.last = now;
+        let mut buf = std::mem::take(&mut self.buf);
+        let mut path = std::mem::take(&mut self.path);
+
+        self.cpu.update(&mut buf);
+        self.cpu.update_load(&mut buf);
+        self.mem.update(&mut buf);
+        self.net.update(&mut buf, dt);
+        self.disk.update_io(&mut buf, dt);
+        self.procs.update(&mut buf, &mut path, self.mem.total, dt);
+        if self.tick % 5 == 0 {
+            self.disk.update_mounts(&mut buf);
+            self.hw.update_battery();
+            self.cpu.update_freq(&mut path, &mut buf);
+        }
+        if self.tick % 2 == 0 {
+            self.hw.update_sensors(&mut buf);
+        }
+        self.hw.update_gpus();
+
+        self.buf = buf;
+        self.path = path;
+        self.tick += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn number_parsing() {
+        assert_eq!(parse_u64(b"12345 rest"), 12345);
+        assert_eq!(parse_i64(b"-20"), -20);
+        assert_eq!(parse_i64(b"19"), 19);
+        assert_eq!(fields(b" a  b\tc\n").count(), 3);
+    }
+
+    #[test]
+    fn history_is_bounded() {
+        let mut h = Hist::default();
+        for i in 0..(HIST + 50) {
+            h.push(i as f32);
+        }
+        assert_eq!(h.v.len(), HIST);
+        assert_eq!(h.v.front().copied(), Some(50.0));
+        assert_eq!(h.max(), (HIST + 49) as f32);
+    }
+
+    #[test]
+    fn cpu_percentages() {
+        let prev = [100, 0, 50, 800, 50, 0, 0, 0];
+        let cur = [200, 0, 100, 1600, 100, 0, 0, 0]; // +100 user, +50 sys, +800 idle, +50 iowait
+        let d = Vec2::new(cur, prev);
+        assert!((d.busy_pct() - 15.0).abs() < 1e-3);
+        assert!((d.pct(&[0]) - 10.0).abs() < 1e-3);
+        assert!((d.pct(&[4]) - 5.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn live_system_is_sane() {
+        let mut s = System::new();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        s.refresh();
+        assert!(s.mem.total > 0 && s.mem.avail <= s.mem.total);
+        assert!(s.cpu.ncpu >= 1 && s.cpu.total <= 100.0);
+        assert!(s.procs.map.contains_key(&std::process::id()));
+    }
+}
