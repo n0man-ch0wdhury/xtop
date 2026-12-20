@@ -210,6 +210,7 @@ fn snapshot(app: &mut App, w: u16, h: u16, keys: &str) -> io::Result<()> {
         let c = &mut app.sys.cpu;
         c.ncpu = n;
         c.cores = (0..n).map(|i| ((i * 37) % 101) as f32).collect();
+        c.core_ids = (0..n as u32).collect();
         c.freq_mhz = vec![3200; n];
     }
     for k in keys.split(',').filter(|k| !k.is_empty()) {
