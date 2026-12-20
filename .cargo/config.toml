@@ -1,0 +1,3 @@
+[build]
+# Tune for the machine you build on. Remove this line for a portable binary.
+rustflags = ["-C", "target-cpu=native"]
