@@ -1,0 +1,441 @@
+use crate::collect::{FastMap, Proc, System};
+use crate::theme::{THEMES, Theme};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SortKey {
+    Pid,
+    User,
+    Pri,
+    Nice,
+    Threads,
+    Virt,
+    Res,
+    Cpu,
+    Mem,
+    Time,
+    Name,
+}
+
+impl SortKey {
+    pub fn default_desc(self) -> bool {
+        matches!(self, SortKey::Cpu | SortKey::Mem | SortKey::Res | SortKey::Virt | SortKey::Time | SortKey::Threads)
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            SortKey::Pid => "PID",
+            SortKey::User => "USER",
+            SortKey::Pri => "PRI",
+            SortKey::Nice => "NI",
+            SortKey::Threads => "THR",
+            SortKey::Virt => "VIRT",
+            SortKey::Res => "RES",
+            SortKey::Cpu => "CPU%",
+            SortKey::Mem => "MEM%",
+            SortKey::Time => "TIME+",
+            SortKey::Name => "COMMAND",
+        }
+    }
+}
+
+pub const SIGNALS: [(i32, &str, &str); 9] = [
+    (libc::SIGTERM, "SIGTERM", "ask politely to exit"),
+    (libc::SIGKILL, "SIGKILL", "force kill, cannot be caught"),
+    (libc::SIGINT, "SIGINT", "interrupt (Ctrl-C)"),
+    (libc::SIGHUP, "SIGHUP", "hang up / reload config"),
+    (libc::SIGQUIT, "SIGQUIT", "quit with core dump"),
+    (libc::SIGSTOP, "SIGSTOP", "pause the process"),
+    (libc::SIGCONT, "SIGCONT", "resume a paused process"),
+    (libc::SIGUSR1, "SIGUSR1", "user defined 1"),
+    (libc::SIGUSR2, "SIGUSR2", "user defined 2"),
+];
+
+pub enum Mode {
+    Normal,
+    Filter,
+    Kill(usize),
+    Help,
+    Detail { pid: u32, cwd: String, exe: String },
+}
+
+#[derive(Clone, Copy)]
+pub struct Row {
+    pub pid: u32,
+    pub depth: u8,
+    pub mask: u64,
+    pub last: bool,
+}
+
+pub struct App {
+    pub sys: System,
+    pub rows: Vec<Row>,
+    pub sel: Option<u32>,
+    pub scroll: usize,
+    pub sort: SortKey,
+    pub desc: bool,
+    pub tree: bool,
+    pub hide_kthreads: bool,
+    pub filter: String,
+    pub mode: Mode,
+    pub theme_idx: usize,
+    pub paused: bool,
+    pub interval: Duration,
+    pub msg: Option<(String, Instant)>,
+    pub quit: bool,
+    pub mouse: bool,
+    // hit-testing data recorded by the renderer
+    pub list_area: Rect,
+    pub header_cols: Vec<(u16, u16, SortKey)>,
+}
+
+impl App {
+    pub fn new(interval: Duration, theme_idx: usize, mouse: bool) -> Self {
+        let mut a = App {
+            sys: System::new(),
+            rows: Vec::new(),
+            sel: None,
+            scroll: 0,
+            sort: SortKey::Cpu,
+            desc: true,
+            tree: false,
+            hide_kthreads: true,
+            filter: String::new(),
+            mode: Mode::Normal,
+            theme_idx,
+            paused: false,
+            interval,
+            msg: None,
+            quit: false,
+            mouse,
+            list_area: Rect::default(),
+            header_cols: Vec::new(),
+        };
+        a.rebuild();
+        a
+    }
+
+    pub fn theme(&self) -> Theme {
+        THEMES[self.theme_idx % THEMES.len()]
+    }
+
+    pub fn refresh(&mut self) {
+        if !self.paused {
+            self.sys.refresh();
+        }
+        self.rebuild();
+    }
+
+    pub fn flash(&mut self, s: impl Into<String>) {
+        self.msg = Some((s.into(), Instant::now()));
+    }
+
+    // ------------------------------------------------------- row building
+
+    pub fn rebuild(&mut self) {
+        let map = &self.sys.procs.map;
+        let (sort, desc) = (self.sort, self.desc);
+        let hide_k = self.hide_kthreads;
+        let users = &self.sys.procs.users;
+        let cmp = |a: &&Proc, b: &&Proc| {
+            use std::cmp::Ordering::Equal;
+            let o = match sort {
+                SortKey::Pid => a.pid.cmp(&b.pid),
+                SortKey::User => users.get(&a.uid).cmp(&users.get(&b.uid)),
+                SortKey::Pri => a.pri.cmp(&b.pri),
+                SortKey::Nice => a.nice.cmp(&b.nice),
+                SortKey::Threads => a.threads.cmp(&b.threads),
+                SortKey::Virt => a.virt.cmp(&b.virt),
+                SortKey::Res => a.rss.cmp(&b.rss),
+                SortKey::Cpu => a.cpu.partial_cmp(&b.cpu).unwrap_or(Equal),
+                SortKey::Mem => a.mem.partial_cmp(&b.mem).unwrap_or(Equal),
+                SortKey::Time => a.ticks.cmp(&b.ticks),
+                SortKey::Name => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+            };
+            let o = if desc { o.reverse() } else { o };
+            o.then(a.pid.cmp(&b.pid))
+        };
+
+        self.rows.clear();
+        if self.filter.is_empty() && self.tree {
+            let mut kids: FastMap<u32, Vec<&Proc>> = FastMap::default();
+            let mut roots: Vec<&Proc> = Vec::new();
+            for p in map.values().filter(|p| !(hide_k && is_kthread(p))) {
+                if p.ppid != 0 && p.ppid != p.pid && map.contains_key(&p.ppid) {
+                    kids.entry(p.ppid).or_default().push(p);
+                } else {
+                    roots.push(p);
+                }
+            }
+            for v in kids.values_mut() {
+                v.sort_unstable_by(cmp);
+            }
+            roots.sort_unstable_by(cmp);
+            fn walk(p: &Proc, depth: u8, mask: u64, last: bool, kids: &FastMap<u32, Vec<&Proc>>, out: &mut Vec<Row>) {
+                out.push(Row { pid: p.pid, depth, mask, last });
+                if let Some(ch) = kids.get(&p.pid) {
+                    if depth >= 60 {
+                        return;
+                    }
+                    let child_mask = if depth >= 1 && last { mask | (1u64 << (depth - 1)) } else { mask };
+                    for (i, c) in ch.iter().enumerate() {
+                        walk(c, depth + 1, child_mask, i + 1 == ch.len(), kids, out);
+                    }
+                }
+            }
+            let n = roots.len();
+            for (i, r) in roots.iter().enumerate() {
+                walk(r, 0, 0, i + 1 == n, &kids, &mut self.rows);
+            }
+        } else {
+            let q = self.filter.to_ascii_lowercase();
+            let mut v: Vec<&Proc> = map
+                .values()
+                .filter(|p| !(hide_k && is_kthread(p)))
+                .filter(|p| {
+                    q.is_empty()
+                        || contains_ci(&p.name, &q)
+                        || contains_ci(&p.cmd, &q)
+                        || users.get(&p.uid).is_some_and(|u| contains_ci(u, &q))
+                        || p.pid.to_string() == q
+                })
+                .collect();
+            v.sort_unstable_by(cmp);
+            self.rows.extend(v.iter().map(|p| Row { pid: p.pid, depth: 0, mask: 0, last: false }));
+        }
+
+        // keep the selection on the same pid, fall back to the first row
+        match self.sel {
+            Some(pid) if self.rows.iter().any(|r| r.pid == pid) => {}
+            _ => self.sel = self.rows.first().map(|r| r.pid),
+        }
+    }
+
+    fn sel_index(&self) -> usize {
+        self.sel.and_then(|pid| self.rows.iter().position(|r| r.pid == pid)).unwrap_or(0)
+    }
+
+    pub fn move_sel(&mut self, delta: isize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let i = (self.sel_index() as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize;
+        self.sel = Some(self.rows[i].pid);
+    }
+
+    /// Called by the renderer so the selected row is always visible.
+    pub fn fit_scroll(&mut self, height: usize) {
+        if height == 0 {
+            return;
+        }
+        let i = self.sel_index();
+        if i < self.scroll {
+            self.scroll = i;
+        } else if i >= self.scroll + height {
+            self.scroll = i + 1 - height;
+        }
+        let max = self.rows.len().saturating_sub(height);
+        self.scroll = self.scroll.min(max);
+    }
+
+    pub fn selected(&self) -> Option<&Proc> {
+        self.sel.and_then(|p| self.sys.procs.map.get(&p))
+    }
+
+    fn set_sort(&mut self, key: SortKey) {
+        if self.sort == key {
+            self.desc = !self.desc;
+        } else {
+            self.sort = key;
+            self.desc = key.default_desc();
+        }
+        self.rebuild();
+    }
+
+    // ------------------------------------------------------------ actions
+
+    fn signal(&mut self, sig: i32, name: &str) {
+        let Some(p) = self.selected() else { return };
+        let (pid, pname) = (p.pid, p.name.clone());
+        let r = unsafe { libc::kill(pid as i32, sig) };
+        if r == 0 {
+            self.flash(format!("sent {name} to {pname} ({pid})"));
+        } else {
+            self.flash(format!("{name} to {pname} ({pid}) failed: {}", std::io::Error::last_os_error()));
+        }
+    }
+
+    fn renice(&mut self, delta: i32) {
+        let Some(p) = self.selected() else { return };
+        let (pid, pname, nice) = (p.pid, p.name.clone(), p.nice);
+        let new = (nice + delta).clamp(-20, 19);
+        let r = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as _, new) };
+        if r == 0 {
+            self.flash(format!("{pname} ({pid}) nice {nice} -> {new}"));
+        } else {
+            self.flash(format!("renice {pname} ({pid}) failed: {}", std::io::Error::last_os_error()));
+        }
+    }
+
+    fn open_detail(&mut self) {
+        if let Some(p) = self.selected() {
+            let pid = p.pid;
+            let link = |n: &str| {
+                std::fs::read_link(format!("/proc/{pid}/{n}"))
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "-".into())
+            };
+            self.mode = Mode::Detail { pid, cwd: link("cwd"), exe: link("exe") };
+        }
+    }
+
+    // -------------------------------------------------------------- input
+
+    pub fn on_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && k.code == KeyCode::Char('c') {
+            self.quit = true;
+            return;
+        }
+        match &mut self.mode {
+            Mode::Filter => {
+                match k.code {
+                    KeyCode::Esc => {
+                        self.filter.clear();
+                        self.mode = Mode::Normal;
+                    }
+                    KeyCode::Enter => self.mode = Mode::Normal,
+                    KeyCode::Backspace => {
+                        self.filter.pop();
+                    }
+                    KeyCode::Char(c) if !ctrl => self.filter.push(c),
+                    KeyCode::Up => self.move_sel(-1),
+                    KeyCode::Down => self.move_sel(1),
+                    _ => {}
+                }
+                self.rebuild();
+            }
+            Mode::Kill(i) => match k.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('k') => self.mode = Mode::Normal,
+                KeyCode::Up => *i = i.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => *i = (*i + 1).min(SIGNALS.len() - 1),
+                KeyCode::Enter => {
+                    let (sig, name, _) = SIGNALS[*i];
+                    self.mode = Mode::Normal;
+                    self.signal(sig, name);
+                }
+                _ => {}
+            },
+            Mode::Help | Mode::Detail { .. } => {
+                if matches!(k.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter | KeyCode::Char('?') | KeyCode::F(1)) {
+                    self.mode = Mode::Normal;
+                }
+            }
+            Mode::Normal => self.on_normal_key(k),
+        }
+    }
+
+    fn on_normal_key(&mut self, k: KeyEvent) {
+        let page = self.list_area.height.max(2) as isize - 1;
+        match k.code {
+            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Up => self.move_sel(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_sel(1),
+            KeyCode::PageUp => self.move_sel(-page),
+            KeyCode::PageDown => self.move_sel(page),
+            KeyCode::Home => self.move_sel(isize::MIN / 2),
+            KeyCode::End => self.move_sel(isize::MAX / 2),
+            KeyCode::Char('/') | KeyCode::F(3) => self.mode = Mode::Filter,
+            KeyCode::Esc => {
+                if !self.filter.is_empty() {
+                    self.filter.clear();
+                    self.rebuild();
+                }
+            }
+            KeyCode::Char('t') | KeyCode::F(5) => {
+                self.tree = !self.tree;
+                self.rebuild();
+            }
+            KeyCode::Char('c') => self.set_sort(SortKey::Cpu),
+            KeyCode::Char('m') => self.set_sort(SortKey::Mem),
+            KeyCode::Char('p') => self.set_sort(SortKey::Pid),
+            KeyCode::Char('n') => self.set_sort(SortKey::Name),
+            KeyCode::Char('u') => self.set_sort(SortKey::User),
+            KeyCode::Char('e') => self.set_sort(SortKey::Time),
+            KeyCode::Char('r') => {
+                self.desc = !self.desc;
+                self.rebuild();
+            }
+            KeyCode::Char('k') | KeyCode::F(9) | KeyCode::Delete => {
+                if self.sel.is_some() {
+                    self.mode = Mode::Kill(0);
+                }
+            }
+            KeyCode::Char('[') | KeyCode::F(7) => self.renice(-1),
+            KeyCode::Char(']') | KeyCode::F(8) => self.renice(1),
+            KeyCode::Char(' ') => {
+                self.paused = !self.paused;
+                self.flash(if self.paused { "paused" } else { "resumed" });
+            }
+            KeyCode::Char('K') => {
+                self.hide_kthreads = !self.hide_kthreads;
+                self.flash(if self.hide_kthreads { "kernel threads hidden" } else { "kernel threads shown" });
+                self.rebuild();
+            }
+            KeyCode::Char('T') => self.theme_idx = (self.theme_idx + 1) % THEMES.len(),
+            KeyCode::Char('+') | KeyCode::Char('=') => {
+                self.interval = (self.interval + Duration::from_millis(250)).min(Duration::from_secs(10));
+                self.flash(format!("refresh {} ms", self.interval.as_millis()));
+            }
+            KeyCode::Char('-') => {
+                self.interval = self.interval.saturating_sub(Duration::from_millis(250)).max(Duration::from_millis(250));
+                self.flash(format!("refresh {} ms", self.interval.as_millis()));
+            }
+            KeyCode::Enter => self.open_detail(),
+            KeyCode::Char('?') | KeyCode::Char('h') | KeyCode::F(1) => self.mode = Mode::Help,
+            _ => {}
+        }
+    }
+
+    pub fn on_mouse(&mut self, m: MouseEvent) {
+        if !matches!(self.mode, Mode::Normal) {
+            return;
+        }
+        let a = self.list_area;
+        let inside = m.column >= a.x && m.column < a.x + a.width && m.row >= a.y.saturating_sub(1) && m.row < a.y + a.height;
+        match m.kind {
+            MouseEventKind::ScrollUp if inside => self.move_sel(-3),
+            MouseEventKind::ScrollDown if inside => self.move_sel(3),
+            MouseEventKind::Down(MouseButton::Left) if inside => {
+                if m.row + 1 == a.y {
+                    let hit = self.header_cols.iter().find(|(x0, x1, _)| m.column >= *x0 && m.column < *x1).map(|c| c.2);
+                    if let Some(k) = hit {
+                        self.set_sort(k);
+                    }
+                } else if m.row >= a.y {
+                    let idx = self.scroll + (m.row - a.y) as usize;
+                    if let Some(r) = self.rows.get(idx) {
+                        self.sel = Some(r.pid);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_kthread(p: &Proc) -> bool {
+    p.pid == 2 || p.ppid == 2
+}
+
+fn contains_ci(hay: &str, needle_lc: &str) -> bool {
+    let (h, n) = (hay.as_bytes(), needle_lc.as_bytes());
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
