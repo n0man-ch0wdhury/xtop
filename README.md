@@ -1,9 +1,9 @@
-# novatop
+# xtop
 
 A fast, modern terminal system monitor for Linux, written in Rust. It combines the
 useful parts of `top`, `htop`, `ptop` and `btop++` in one small binary.
 
-![novatop](screenshot.png)
+![xtop](screenshot.png)
 
 ## Features
 
@@ -26,7 +26,7 @@ useful parts of `top`, `htop`, `ptop` and `btop++` in one small binary.
 
 ```sh
 cargo build --release
-./target/release/novatop
+./target/release/xtop
 ```
 
 `.cargo/config.toml` builds with `-C target-cpu=native` for the machine you compile on.

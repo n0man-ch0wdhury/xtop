@@ -241,7 +241,7 @@ fn draw_header(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
     let s = &app.sys;
     let badge = Style::new().fg(th.badge_fg).bg(th.accent).add_modifier(Modifier::BOLD);
     let left = Line::from(vec![
-        Span::styled(" ◆ novatop ", badge),
+        Span::styled(" ◆ xtop ", badge),
         Span::styled(format!("  {}", s.host), Style::new().fg(th.fg).add_modifier(Modifier::BOLD)),
         Span::styled(format!("  linux {}", s.kernel), Style::new().fg(th.dim)),
     ]);
@@ -786,7 +786,7 @@ fn draw_help(f: &mut Frame, area: Rect, th: &Theme) {
         ("Sensors", "GPU, hwmon temperatures and battery when present"),
     ];
     let a = centered(area, 78, rows.len() as u16 + 4);
-    let inner = popup(f, a, th, "novatop help");
+    let inner = popup(f, a, th, "xtop help");
     let lines: Vec<Line> = rows
         .iter()
         .map(|(k, d)| Line::from(vec![Span::styled(format!(" {k:<24}"), Style::new().fg(th.accent).add_modifier(Modifier::BOLD)), Span::styled(*d, Style::new().fg(th.fg))]))

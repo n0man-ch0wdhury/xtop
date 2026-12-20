@@ -13,9 +13,9 @@ use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 const HELP: &str = "\
-novatop - fast, modern terminal system monitor
+xtop - fast, modern terminal system monitor
 
-USAGE: novatop [OPTIONS]
+USAGE: xtop [OPTIONS]
 
 OPTIONS:
   -d, --delay <ms>       refresh interval in milliseconds (default 1000, min 250)
@@ -49,7 +49,7 @@ fn parse_args() -> Opts {
                 std::process::exit(0);
             }
             "-V" | "--version" => {
-                println!("novatop {}", env!("CARGO_PKG_VERSION"));
+                println!("xtop {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             "-d" | "--delay" => o.delay = it.next().and_then(|v| v.parse().ok()).unwrap_or(1000).max(250),
@@ -144,7 +144,7 @@ fn snapshot(app: &mut App, w: u16, h: u16, keys: &str) -> io::Result<()> {
         std::thread::sleep(Duration::from_millis(200));
         app.refresh();
     }
-    if let Some(n) = std::env::var("NOVATOP_FAKE_CORES").ok().and_then(|v| v.parse::<usize>().ok()) {
+    if let Some(n) = std::env::var("XTOP_FAKE_CORES").ok().and_then(|v| v.parse::<usize>().ok()) {
         // test hook: pretend the machine has many cores to exercise the CPU panel layout
         let c = &mut app.sys.cpu;
         c.ncpu = n;
