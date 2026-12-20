@@ -1,0 +1,223 @@
+mod app;
+mod collect;
+mod theme;
+mod ui;
+
+use app::App;
+use ratatui::Terminal;
+use ratatui::backend::{CrosstermBackend, TestBackend};
+use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::execute;
+use ratatui::style::{Color, Modifier};
+use std::io::{self, Write};
+use std::time::{Duration, Instant};
+
+const HELP: &str = "\
+novatop - fast, modern terminal system monitor
+
+USAGE: novatop [OPTIONS]
+
+OPTIONS:
+  -d, --delay <ms>       refresh interval in milliseconds (default 1000, min 250)
+      --theme <name>     nova | tokyo | gruvbox | nord | mono (default nova)
+      --tree             start in process tree view
+      --no-mouse         do not capture the mouse
+      --snapshot <WxH>   render a single frame as ANSI text and exit (for docs and tests)
+      --keys <list>      with --snapshot: comma separated keys to press first, e.g. t,down,enter
+      --bench <N>        run N refresh+render cycles headless and print timings
+  -h, --help             show this help
+  -V, --version          show the version
+";
+
+struct Opts {
+    delay: u64,
+    theme: usize,
+    tree: bool,
+    mouse: bool,
+    snapshot: Option<(u16, u16)>,
+    keys: String,
+    bench: Option<u32>,
+}
+
+fn parse_args() -> Opts {
+    let mut o = Opts { delay: 1000, theme: 0, tree: false, mouse: true, snapshot: None, keys: String::new(), bench: None };
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-h" | "--help" => {
+                print!("{HELP}");
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!("novatop {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            "-d" | "--delay" => o.delay = it.next().and_then(|v| v.parse().ok()).unwrap_or(1000).max(250),
+            "--theme" => {
+                let n = it.next().unwrap_or_default();
+                match theme::theme_by_name(&n) {
+                    Some(i) => o.theme = i,
+                    None => {
+                        eprintln!("unknown theme '{n}'");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--tree" => o.tree = true,
+            "--no-mouse" => o.mouse = false,
+            "--snapshot" => {
+                let v = it.next().unwrap_or_default();
+                let (w, h) = v.split_once('x').unwrap_or(("160", "48"));
+                o.snapshot = Some((w.parse().unwrap_or(160), h.parse().unwrap_or(48)));
+            }
+            "--keys" => o.keys = it.next().unwrap_or_default(),
+            "--bench" => o.bench = Some(it.next().and_then(|v| v.parse().ok()).unwrap_or(200)),
+            other => {
+                eprintln!("unknown option '{other}'\n\n{HELP}");
+                std::process::exit(2);
+            }
+        }
+    }
+    o
+}
+
+fn main() -> io::Result<()> {
+    let o = parse_args();
+    let mut app = App::new(Duration::from_millis(o.delay), o.theme, o.mouse);
+    app.tree = o.tree;
+    if let Some(n) = o.bench {
+        return bench(&mut app, n);
+    }
+    match o.snapshot {
+        Some((w, h)) => snapshot(&mut app, w, h, &o.keys),
+        None => run_tui(&mut app),
+    }
+}
+
+fn run_tui(app: &mut App) -> io::Result<()> {
+    let mut terminal = ratatui::init();
+    if app.mouse {
+        execute!(io::stdout(), EnableMouseCapture)?;
+    }
+    let res = event_loop(&mut terminal, app);
+    if app.mouse {
+        let _ = execute!(io::stdout(), DisableMouseCapture);
+    }
+    ratatui::restore();
+    res
+}
+
+fn event_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> io::Result<()> {
+    let mut dirty = true;
+    let mut next = Instant::now() + app.interval;
+    while !app.quit {
+        if dirty {
+            terminal.draw(|f| ui::draw(f, app))?;
+            dirty = false;
+        }
+        let wait = next.saturating_duration_since(Instant::now());
+        if event::poll(wait)? {
+            loop {
+                match event::read()? {
+                    Event::Key(k) if k.kind == KeyEventKind::Press => app.on_key(k),
+                    Event::Mouse(m) => app.on_mouse(m),
+                    _ => {}
+                }
+                dirty = true;
+                if !event::poll(Duration::ZERO)? {
+                    break;
+                }
+            }
+        }
+        if Instant::now() >= next {
+            app.refresh();
+            dirty = true;
+            next = Instant::now() + app.interval;
+        }
+    }
+    Ok(())
+}
+
+/// Render one frame into an off-screen buffer and print it with ANSI colours.
+fn snapshot(app: &mut App, w: u16, h: u16, keys: &str) -> io::Result<()> {
+    for _ in 0..12 {
+        std::thread::sleep(Duration::from_millis(200));
+        app.refresh();
+    }
+    if let Some(n) = std::env::var("NOVATOP_FAKE_CORES").ok().and_then(|v| v.parse::<usize>().ok()) {
+        // test hook: pretend the machine has many cores to exercise the CPU panel layout
+        let c = &mut app.sys.cpu;
+        c.ncpu = n;
+        c.cores = (0..n).map(|i| ((i * 37) % 101) as f32).collect();
+        c.freq_mhz = vec![3200; n];
+    }
+    for k in keys.split(',').filter(|k| !k.is_empty()) {
+        let code = match k {
+            "enter" => KeyCode::Enter,
+            "esc" => KeyCode::Esc,
+            "down" => KeyCode::Down,
+            "up" => KeyCode::Up,
+            "pgdn" => KeyCode::PageDown,
+            "home" => KeyCode::Home,
+            "end" => KeyCode::End,
+            "backspace" => KeyCode::Backspace,
+            "space" => KeyCode::Char(' '),
+            "comma" => KeyCode::Char(','),
+            c if c.chars().count() == 1 => KeyCode::Char(c.chars().next().unwrap()),
+            _ => continue,
+        };
+        app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+    let mut term = Terminal::new(TestBackend::new(w, h)).expect("test backend");
+    term.draw(|f| ui::draw(f, app)).expect("draw");
+    let buf = term.backend().buffer();
+    let mut out = String::new();
+    for y in 0..h {
+        let mut last = (Color::Reset, Color::Reset, Modifier::empty());
+        for x in 0..w {
+            let c = &buf[(x, y)];
+            let cur = (c.fg, c.bg, c.modifier);
+            if cur != last {
+                out.push_str("\x1b[0m");
+                if cur.2.contains(Modifier::BOLD) {
+                    out.push_str("\x1b[1m");
+                }
+                if let Color::Rgb(r, g, b) = cur.0 {
+                    out.push_str(&format!("\x1b[38;2;{r};{g};{b}m"));
+                }
+                if let Color::Rgb(r, g, b) = cur.1 {
+                    out.push_str(&format!("\x1b[48;2;{r};{g};{b}m"));
+                }
+                last = cur;
+            }
+            out.push_str(c.symbol());
+        }
+        out.push_str("\x1b[0m\n");
+    }
+    io::stdout().write_all(out.as_bytes())
+}
+
+/// Headless timing of the three stages of one frame: collect, sort/filter, render.
+fn bench(app: &mut App, n: u32) -> io::Result<()> {
+    let mut term = Terminal::new(TestBackend::new(200, 60)).expect("test backend");
+    let (mut t_collect, mut t_rows, mut t_draw) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+    for _ in 0..n {
+        let t = Instant::now();
+        app.sys.refresh();
+        t_collect += t.elapsed();
+        let t = Instant::now();
+        app.rebuild();
+        t_rows += t.elapsed();
+        let t = Instant::now();
+        term.draw(|f| ui::draw(f, app)).expect("draw");
+        t_draw += t.elapsed();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let us = |d: Duration| d.as_secs_f64() * 1e6 / n as f64;
+    println!("processes: {}", app.sys.procs.map.len());
+    println!("collect /proc: {:>8.0} us", us(t_collect));
+    println!("sort + filter: {:>8.0} us", us(t_rows));
+    println!("render frame:  {:>8.0} us", us(t_draw));
+    println!("total / frame: {:>8.0} us", us(t_collect + t_rows + t_draw));
+    Ok(())
+}
