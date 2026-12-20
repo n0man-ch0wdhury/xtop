@@ -71,7 +71,7 @@ Delete that file if you need a binary you can copy to other CPUs.
 ## Options
 
 ```
--d, --delay <ms>       refresh interval (default 1000, minimum 250)
+-d, --delay <ms>       refresh interval (default 1000, 250 to 10000)
     --theme <name>     colour theme (default xtop)
     --list-themes      print all theme names and exit
     --tree             start in tree view
@@ -104,7 +104,7 @@ xtop reads `~/.xtop/config` at startup. Picking a theme creates it, or you can w
 
 ```
 theme = dracula
-delay = 1000     # refresh interval in milliseconds, minimum 250
+delay = 1000     # refresh interval in milliseconds, 250 to 10000
 tree = false     # start in tree view
 mouse = true     # capture the mouse
 ```

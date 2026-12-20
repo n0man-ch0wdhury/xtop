@@ -237,7 +237,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     match &app.mode {
         Mode::Help => draw_help(f, area, &th),
         Mode::Themes { query, hits, sel, .. } => draw_themes(f, area, query, hits, *sel, &th),
-        Mode::Kill(i) => draw_kill(f, area, app, *i, &th),
+        Mode::Kill { sel, pid, .. } => draw_kill(f, area, app, *sel, *pid, &th),
         Mode::Detail { pid, cwd, exe } => draw_detail(f, area, app, *pid, cwd, exe, &th),
         _ => {}
     }
@@ -844,9 +844,12 @@ fn draw_themes(f: &mut Frame, area: Rect, query: &str, hits: &[usize], sel: usiz
     f.render_widget(Paragraph::new(Span::styled(" ↑↓ preview · Enter keep · Esc cancel", Style::new().fg(th.dim))), hint);
 }
 
-fn draw_kill(f: &mut Frame, area: Rect, app: &App, sel: usize, th: &Theme) {
+fn draw_kill(f: &mut Frame, area: Rect, app: &App, sel: usize, pid: u32, th: &Theme) {
     let a = centered(area, 56, SIGNALS.len() as u16 + 5);
-    let name = app.selected().map(|p| format!("{} ({})", p.name, p.pid)).unwrap_or_default();
+    let name = match app.sys.procs.map.get(&pid) {
+        Some(p) => format!("{} ({pid})", p.name),
+        None => format!("{pid} (exited)"),
+    };
     let inner = popup(f, a, th, "send signal");
     let mut lines = vec![Line::from(Span::styled(format!(" to {name}"), Style::new().fg(th.dim))), Line::raw("")];
     for (i, (n, s, d)) in SIGNALS.iter().enumerate() {

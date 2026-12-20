@@ -19,7 +19,7 @@ xtop - fast, modern terminal system monitor
 USAGE: xtop [OPTIONS]
 
 OPTIONS:
-  -d, --delay <ms>       refresh interval in milliseconds (default 1000, min 250)
+  -d, --delay <ms>       refresh interval in milliseconds (default 1000, 250 to 10000)
       --theme <name>     colour theme (default xtop), press T in xtop to browse them
       --list-themes      print all theme names and exit
       --tree             start in process tree view
@@ -44,6 +44,12 @@ struct Opts {
     warning: Option<String>,
 }
 
+/// Keep the refresh interval in the same range the `+` and `-` keys allow. An unbounded
+/// value would overflow `Instant + Duration` in the event loop.
+fn clamp_delay(ms: u64) -> u64 {
+    ms.clamp(250, 10_000)
+}
+
 fn parse_args() -> Opts {
     let (cfg, mut warnings) = config::path().map(|p| config::load(&p)).unwrap_or_default();
     let theme = cfg.theme.as_deref().and_then(|n| {
@@ -54,7 +60,7 @@ fn parse_args() -> Opts {
         i
     });
     let mut o = Opts {
-        delay: cfg.delay.unwrap_or(1000).max(250),
+        delay: clamp_delay(cfg.delay.unwrap_or(1000)),
         theme: theme.unwrap_or(0),
         tree: cfg.tree.unwrap_or(false),
         mouse: cfg.mouse.unwrap_or(true),
@@ -74,7 +80,7 @@ fn parse_args() -> Opts {
                 println!("xtop {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
-            "-d" | "--delay" => o.delay = it.next().and_then(|v| v.parse().ok()).unwrap_or(1000).max(250),
+            "-d" | "--delay" => o.delay = clamp_delay(it.next().and_then(|v| v.parse().ok()).unwrap_or(1000)),
             "--theme" => {
                 let n = it.next().unwrap_or_default();
                 match theme::theme_by_name(&n) {

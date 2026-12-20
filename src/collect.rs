@@ -318,6 +318,7 @@ pub struct DiskIo {
     prev_w: u64,
     pub r_rate: f64,
     pub w_rate: f64,
+    alive: bool,
 }
 
 #[derive(Default)]
@@ -329,6 +330,8 @@ pub struct DiskStat {
     pub r_hist: Hist,
     pub w_hist: Hist,
     seen: bool,
+    /// Names in /proc/diskstats that are partitions, not whole devices: checked once, then skipped.
+    partitions: Vec<String>,
 }
 
 const REAL_FS: &[&str] = &[
@@ -377,17 +380,24 @@ impl DiskStat {
     }
 
     fn update_io(&mut self, buf: &mut Vec<u8>, dt: f64) {
-        if !read_into("/proc/diskstats", buf) {
-            return;
+        if read_into("/proc/diskstats", buf) {
+            self.ingest_io(buf, dt, |name| std::path::Path::new("/sys/block").join(name).exists());
         }
+    }
+
+    /// Parse /proc/diskstats text. `whole_device` tells a disk from a partition.
+    fn ingest_io(&mut self, buf: &[u8], dt: f64, whole_device: impl Fn(&str) -> bool) {
         let first = !self.seen;
         self.seen = true;
         let (mut tr, mut tw) = (0.0, 0.0);
+        for d in &mut self.io {
+            d.alive = false;
+        }
         for line in buf.split(|&b| b == b'\n') {
             let mut it = fields(line);
             let (_, _, Some(name)) = (it.next(), it.next(), it.next()) else { continue };
             let name = String::from_utf8_lossy(name).into_owned();
-            if name.starts_with("loop") || name.starts_with("ram") || name.starts_with("zram") {
+            if name.starts_with("loop") || name.starts_with("ram") || name.starts_with("zram") || self.partitions.contains(&name) {
                 continue;
             }
             let rest: Vec<&[u8]> = it.collect();
@@ -399,14 +409,16 @@ impl DiskStat {
             let slot = match self.io.iter().position(|d| d.name == name) {
                 Some(i) => i,
                 None => {
-                    if !std::path::Path::new("/sys/block").join(&name).exists() {
-                        continue; // partition, not a whole device
+                    if !whole_device(&name) {
+                        self.partitions.push(name); // partition, not a whole device
+                        continue;
                     }
-                    self.io.push(DiskIo { name, prev_r: rb, prev_w: wb, r_rate: 0.0, w_rate: 0.0 });
+                    self.io.push(DiskIo { name, prev_r: rb, prev_w: wb, r_rate: 0.0, w_rate: 0.0, alive: true });
                     self.io.len() - 1
                 }
             };
             let d = &mut self.io[slot];
+            d.alive = true;
             if !first {
                 d.r_rate = rb.saturating_sub(d.prev_r) as f64 / dt;
                 d.w_rate = wb.saturating_sub(d.prev_w) as f64 / dt;
@@ -416,6 +428,8 @@ impl DiskStat {
             tr += d.r_rate;
             tw += d.w_rate;
         }
+        // forget unplugged devices
+        self.io.retain(|d| d.alive);
         self.r_rate = tr;
         self.w_rate = tw;
         self.r_hist.push(tr as f32);
@@ -433,6 +447,7 @@ pub struct Iface {
     pub tx: u64,
     pub rx_rate: f64,
     pub tx_rate: f64,
+    alive: bool,
 }
 
 #[derive(Default)]
@@ -449,12 +464,19 @@ pub struct NetStat {
 
 impl NetStat {
     fn update(&mut self, buf: &mut Vec<u8>, dt: f64) {
-        if !read_into("/proc/net/dev", buf) {
-            return;
+        if read_into("/proc/net/dev", buf) {
+            self.ingest(buf, dt);
         }
+    }
+
+    /// Parse /proc/net/dev text.
+    fn ingest(&mut self, buf: &[u8], dt: f64) {
         let first = !self.seen;
         self.seen = true;
         let (mut rr, mut tr, mut rt, mut tt) = (0.0, 0.0, 0u64, 0u64);
+        for i in &mut self.ifaces {
+            i.alive = false;
+        }
         for line in buf.split(|&b| b == b'\n').skip(2) {
             let Some(colon) = line.iter().position(|&b| b == b':') else { continue };
             let name = String::from_utf8_lossy(&line[..colon]).trim().to_string();
@@ -469,11 +491,12 @@ impl NetStat {
             let slot = match self.ifaces.iter().position(|i| i.name == name) {
                 Some(i) => i,
                 None => {
-                    self.ifaces.push(Iface { name, prev_rx: rx, prev_tx: tx, rx, tx, rx_rate: 0.0, tx_rate: 0.0 });
+                    self.ifaces.push(Iface { name, prev_rx: rx, prev_tx: tx, rx, tx, rx_rate: 0.0, tx_rate: 0.0, alive: true });
                     self.ifaces.len() - 1
                 }
             };
             let i = &mut self.ifaces[slot];
+            i.alive = true;
             if !first {
                 i.rx_rate = rx.saturating_sub(i.prev_rx) as f64 / dt;
                 i.tx_rate = tx.saturating_sub(i.prev_tx) as f64 / dt;
@@ -487,6 +510,8 @@ impl NetStat {
             rt += rx;
             tt += tx;
         }
+        // forget removed interfaces (container veths come and go)
+        self.ifaces.retain(|i| i.alive);
         self.rx_rate = rr;
         self.tx_rate = tr;
         self.rx_total = rt;
@@ -701,6 +726,17 @@ pub struct Proc {
     epoch: u32,
 }
 
+#[cfg(test)]
+impl Proc {
+    /// A process for tests that do not read /proc.
+    pub fn fake(pid: u32, ppid: u32, name: &str, cpu: f32) -> Self {
+        Proc {
+            pid, ppid, uid: 0, name: name.into(), cmd: name.into(), state: b'S', nice: 0, pri: 20, threads: 1,
+            virt: 0, rss: 0, ticks: 0, start: pid as u64, cpu, mem: 0.0, prev_ticks: 0, epoch: 0,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ProcStat {
     pub map: FastMap<u32, Proc>,
@@ -801,7 +837,9 @@ impl ProcStat {
                     if p.name.as_bytes() != comm {
                         p.name = String::from_utf8_lossy(comm).into_owned();
                     }
-                    if p.cmd.is_empty() {
+                    // a process read just after fork may not have its command line yet; kernel
+                    // threads and zombies never do, so do not open the file for them every tick
+                    if p.cmd.is_empty() && state != b'Z' && !is_kthread(pid, ppid) {
                         p.cmd = read_cmdline(path, pid, &mut cbuf);
                     }
                 }
@@ -829,6 +867,11 @@ impl ProcStat {
         self.total_threads = threads;
         self.running = running;
     }
+}
+
+/// Kernel threads are kthreadd (pid 2) and its children.
+pub fn is_kthread(pid: u32, ppid: u32) -> bool {
+    pid == 2 || ppid == 2
 }
 
 fn read_cmdline(path: &mut String, pid: u32, buf: &mut Vec<u8>) -> String {
@@ -950,6 +993,51 @@ mod tests {
         assert!((d.busy_pct() - 15.0).abs() < 1e-3);
         assert!((d.pct(&[0]) - 10.0).abs() < 1e-3);
         assert!((d.pct(&[4]) - 5.0).abs() < 1e-3);
+    }
+
+    fn net_dev(lines: &[(&str, u64, u64)]) -> Vec<u8> {
+        let mut s = String::from("Inter-|   Receive\n face |bytes\n");
+        for (n, rx, tx) in lines {
+            let _ = writeln!(s, "{n:>6}: {rx} 0 0 0 0 0 0 0 {tx} 0 0 0 0 0 0 0");
+        }
+        s.into_bytes()
+    }
+
+    #[test]
+    fn network_rates_and_removed_interfaces() {
+        let mut n = NetStat::default();
+        n.ingest(&net_dev(&[("lo", 9, 9), ("eth0", 1000, 500), ("veth1", 0, 0)]), 1.0);
+        assert_eq!(n.ifaces.len(), 2, "lo is skipped");
+        assert_eq!(n.rx_rate, 0.0, "no rate from the first sample");
+        n.ingest(&net_dev(&[("eth0", 3000, 1500), ("veth1", 100, 0)]), 2.0);
+        assert_eq!((n.rx_rate, n.tx_rate), (1050.0, 500.0));
+        n.ingest(&net_dev(&[("eth0", 3000, 1500)]), 1.0);
+        assert_eq!(n.ifaces.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["eth0"], "veth1 is gone");
+        assert_eq!((n.rx_total, n.tx_total), (3000, 1500));
+    }
+
+    fn diskstats(lines: &[(&str, u64, u64)]) -> Vec<u8> {
+        let mut s = String::new();
+        for (n, r, w) in lines {
+            let _ = writeln!(s, "   8 0 {n} 1 0 {r} 0 1 0 {w} 0 0 0 0");
+        }
+        s.into_bytes()
+    }
+
+    #[test]
+    fn disk_rates_skip_partitions_and_forget_unplugged() {
+        let calls = std::cell::Cell::new(0);
+        let whole = |n: &str| {
+            calls.set(calls.get() + 1);
+            !n.ends_with(char::is_numeric)
+        };
+        let mut d = DiskStat::default();
+        d.ingest_io(&diskstats(&[("sda", 0, 0), ("sda1", 0, 0), ("sdb", 0, 0), ("loop0", 0, 0)]), 1.0, whole);
+        d.ingest_io(&diskstats(&[("sda", 4, 2), ("sda1", 4, 2), ("sdb", 2, 0)]), 1.0, whole);
+        assert_eq!((d.r_rate, d.w_rate), (6.0 * 512.0, 2.0 * 512.0));
+        assert_eq!(calls.get(), 3, "each new name is checked once");
+        d.ingest_io(&diskstats(&[("sda", 4, 2), ("sda1", 4, 2)]), 1.0, whole);
+        assert_eq!(d.io.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["sda"], "sdb was unplugged");
     }
 
     #[test]
