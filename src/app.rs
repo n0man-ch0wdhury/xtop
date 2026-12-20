@@ -57,7 +57,9 @@ pub const SIGNALS: [(i32, &str, &str); 9] = [
 pub enum Mode {
     Normal,
     Filter,
-    Kill(usize),
+    /// Signal menu: highlighted signal, and the process it was opened on (pid and start time),
+    /// so a refresh that moves the selection can never redirect the signal.
+    Kill { sel: usize, pid: u32, start: u64 },
     Help,
     Detail { pid: u32, cwd: String, exe: String },
     /// Theme picker: search text, matching themes, highlighted match, theme to restore on Esc.
@@ -262,9 +264,12 @@ impl App {
 
     // ------------------------------------------------------------ actions
 
-    fn signal(&mut self, sig: i32, name: &str) {
-        let Some(p) = self.selected() else { return };
-        let (pid, pname) = (p.pid, p.name.clone());
+    fn signal(&mut self, pid: u32, start: u64, sig: i32, name: &str) {
+        let Some(p) = self.sys.procs.map.get(&pid).filter(|p| p.start == start) else {
+            self.flash(format!("{name} not sent: process {pid} has exited"));
+            return;
+        };
+        let pname = p.name.clone();
         let r = unsafe { libc::kill(pid as i32, sig) };
         if r == 0 {
             self.flash(format!("sent {name} to {pname} ({pid})"));
@@ -323,14 +328,15 @@ impl App {
                 }
                 self.rebuild();
             }
-            Mode::Kill(i) => match k.code {
+            Mode::Kill { sel, pid, start } => match k.code {
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('k') => self.mode = Mode::Normal,
-                KeyCode::Up => *i = i.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => *i = (*i + 1).min(SIGNALS.len() - 1),
+                KeyCode::Up => *sel = sel.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1).min(SIGNALS.len() - 1),
                 KeyCode::Enter => {
-                    let (sig, name, _) = SIGNALS[*i];
+                    let (sig, name, _) = SIGNALS[*sel];
+                    let (pid, start) = (*pid, *start);
                     self.mode = Mode::Normal;
-                    self.signal(sig, name);
+                    self.signal(pid, start, sig, name);
                 }
                 _ => {}
             },
@@ -416,8 +422,8 @@ impl App {
                 self.rebuild();
             }
             KeyCode::Char('k') | KeyCode::F(9) | KeyCode::Delete => {
-                if self.sel.is_some() {
-                    self.mode = Mode::Kill(0);
+                if let Some(p) = self.selected() {
+                    self.mode = Mode::Kill { sel: 0, pid: p.pid, start: p.start };
                 }
             }
             KeyCode::Char('[') | KeyCode::F(7) => self.renice(-1),
@@ -484,7 +490,7 @@ impl App {
 }
 
 fn is_kthread(p: &Proc) -> bool {
-    p.pid == 2 || p.ppid == 2
+    crate::collect::is_kthread(p.pid, p.ppid)
 }
 
 fn contains_ci(hay: &str, needle_lc: &str) -> bool {
@@ -504,6 +510,114 @@ mod tests {
 
     fn press(a: &mut App, code: KeyCode) {
         a.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    /// An app showing only the given processes. `rebuild` is used, never `refresh`, so /proc is not read again.
+    fn with_procs(procs: Vec<Proc>) -> App {
+        let mut a = App::new(Duration::from_secs(1), 0, false);
+        a.sys.procs.map = procs.into_iter().map(|p| (p.pid, p)).collect();
+        a.sel = None;
+        a.rebuild();
+        a
+    }
+
+    fn pids(a: &App) -> Vec<u32> {
+        a.rows.iter().map(|r| r.pid).collect()
+    }
+
+    #[test]
+    fn sorts_reverses_and_filters() {
+        let mut a = with_procs(vec![
+            Proc::fake(1, 0, "init", 0.5),
+            Proc::fake(10, 1, "Bash", 30.0),
+            Proc::fake(20, 1, "cargo", 90.0),
+            Proc::fake(30, 2, "kworker", 99.0),
+        ]);
+        assert_eq!(pids(&a), [20, 10, 1], "busiest first, kernel threads hidden");
+        press(&mut a, KeyCode::Char('n'));
+        assert_eq!(pids(&a), [10, 20, 1], "names compare without case");
+        press(&mut a, KeyCode::Char('r'));
+        assert_eq!(pids(&a), [1, 20, 10]);
+        press(&mut a, KeyCode::Char('K'));
+        assert_eq!(pids(&a).len(), 4);
+
+        press(&mut a, KeyCode::Char('/'));
+        for c in "CAR".chars() {
+            press(&mut a, KeyCode::Char(c));
+        }
+        assert_eq!(pids(&a), [20]);
+        assert_eq!(a.sel, Some(20), "selection follows the filter");
+        press(&mut a, KeyCode::Esc);
+        assert!(a.filter.is_empty() && pids(&a).len() == 4);
+    }
+
+    #[test]
+    fn tree_nests_children_under_parents() {
+        let mut a = with_procs(vec![
+            Proc::fake(1, 0, "init", 0.0),
+            Proc::fake(5, 1, "sshd", 1.0),
+            Proc::fake(6, 5, "zsh", 2.0),
+            Proc::fake(7, 1, "cron", 5.0),
+            Proc::fake(8, 99, "orphan", 0.0),
+        ]);
+        press(&mut a, KeyCode::Char('t'));
+        let rows: Vec<(u32, u8, bool)> = a.rows.iter().map(|r| (r.pid, r.depth, r.last)).collect();
+        assert_eq!(rows, [(1, 0, false), (7, 1, false), (5, 1, true), (6, 2, true), (8, 0, true)]);
+    }
+
+    #[test]
+    fn selection_stays_on_its_process_and_clamps() {
+        let mut a = with_procs((1..=5).map(|p| Proc::fake(p, 0, "x", p as f32)).collect());
+        press(&mut a, KeyCode::Down);
+        assert_eq!(a.sel, Some(4));
+        a.sys.procs.map.get_mut(&4).unwrap().cpu = 100.0;
+        a.rebuild();
+        assert_eq!((a.sel, pids(&a)[0]), (Some(4), 4), "selection moved with the process");
+        press(&mut a, KeyCode::End);
+        press(&mut a, KeyCode::Down);
+        assert_eq!(a.sel, Some(1));
+        press(&mut a, KeyCode::Home);
+        press(&mut a, KeyCode::Up);
+        assert_eq!(a.sel, Some(4));
+    }
+
+    fn sleeper() -> std::process::Child {
+        std::process::Command::new("sleep").arg("30").spawn().expect("spawn sleep")
+    }
+
+    fn signalled(c: &mut std::process::Child) -> Option<i32> {
+        use std::os::unix::process::ExitStatusExt;
+        std::thread::sleep(Duration::from_millis(100));
+        c.try_wait().unwrap().and_then(|s| s.signal())
+    }
+
+    #[test]
+    fn signal_menu_targets_the_process_it_was_opened_on() {
+        let (mut target, mut decoy) = (sleeper(), sleeper());
+        let mut a = App::new(Duration::from_secs(1), 0, false);
+        a.sel = Some(target.id());
+        press(&mut a, KeyCode::Char('k'));
+        a.sel = Some(decoy.id()); // a refresh moved the selection while the menu was open
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(signalled(&mut target), Some(libc::SIGTERM));
+        assert_eq!(signalled(&mut decoy), None);
+
+        // the target exits while the menu is open: nothing is sent at all
+        let mut gone = sleeper();
+        a.sys.refresh();
+        a.rebuild();
+        a.sel = Some(gone.id());
+        press(&mut a, KeyCode::Char('k'));
+        gone.kill().unwrap();
+        gone.wait().unwrap();
+        a.sys.refresh();
+        a.rebuild();
+        a.sel = Some(decoy.id());
+        press(&mut a, KeyCode::Enter);
+        assert!(a.msg.as_ref().unwrap().0.contains("has exited"));
+        assert_eq!(signalled(&mut decoy), None);
+        decoy.kill().unwrap();
+        decoy.wait().unwrap();
     }
 
     #[test]
