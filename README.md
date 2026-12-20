@@ -96,9 +96,12 @@ Tested: unit tests (`cargo test`), a pseudo-terminal run with keyboard and mouse
 renice actions on a real process, rendering at 16 terminal sizes from 1x1 to 300x90 in a build with
 overflow checks, and values cross-checked against `free` and `df`.
 
-Not tested: temperature sensors, battery, AMD and NVIDIA GPU panels. The VM used for development has
-none of them, so those code paths are written from the kernel and driver documentation and have
-not run against real hardware.
+Tested on one laptop (Ryzen 7 250 with Radeon 780M): temperature sensors (idle and under CPU load),
+battery level (idle on AC, discharging and charging), and AMD GPU usage, VRAM and temperature, all
+checked against the values in `/sys`.
+
+Not tested on real hardware: NVIDIA GPUs (only the parsing of sample `nvidia-smi` output was
+checked), discrete or multiple AMD GPUs, and AMD GPU usage under heavy load.
 
 ## Limits and ideas
 
