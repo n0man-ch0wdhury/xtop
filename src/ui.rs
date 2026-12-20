@@ -115,17 +115,17 @@ fn braille_graph(buf: &mut Buffer, a: Rect, data: &VecDeque<f32>, max: f32, inve
     for cx in 0..a.width as usize {
         for cy in 0..a.height as usize {
             let mut bits = 0u8;
-            for sub in 0..2 {
+            for (sub, sub_dots) in DOTS.iter().enumerate() {
                 let di = n - cols as isize + (cx * 2 + sub) as isize;
                 if di < 0 {
                     continue;
                 }
                 let v = data[di as usize];
                 let h = (((v / max).clamp(0.0, 1.0) * dots as f32).ceil() as usize).max(1);
-                for r in 0..4 {
+                for (r, &dot) in sub_dots.iter().enumerate() {
                     let from_base = if invert { cy * 4 + r } else { (a.height as usize - 1 - cy) * 4 + (3 - r) };
                     if from_base < h {
-                        bits |= DOTS[sub][r];
+                        bits |= dot;
                     }
                 }
             }
@@ -157,6 +157,7 @@ fn hbar(buf: &mut Buffer, x: u16, y: u16, w: u16, frac: f32, th: &Theme, color: 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn meter_line(
     buf: &mut Buffer,
     r: Rect,
@@ -760,7 +761,7 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
     Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h)
 }
 
-fn popup<'a>(f: &mut Frame, area: Rect, th: &Theme, title: &'a str) -> Rect {
+fn popup(f: &mut Frame, area: Rect, th: &Theme, title: &str) -> Rect {
     f.render_widget(Clear, area);
     paint_bg(f, area, th);
     let b = Block::bordered()

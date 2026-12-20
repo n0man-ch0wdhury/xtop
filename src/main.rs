@@ -50,6 +50,29 @@ fn clamp_delay(ms: u64) -> u64 {
     ms.clamp(250, 10_000)
 }
 
+/// Print a usage error and exit with status 2, like other command-line tools.
+fn usage_error(msg: &str) -> ! {
+    eprintln!("xtop: {msg}\nTry 'xtop --help' for more information.");
+    std::process::exit(2);
+}
+
+/// The value after an option, or a usage error if it is missing.
+fn value(it: &mut impl Iterator<Item = String>, opt: &str) -> String {
+    it.next().unwrap_or_else(|| usage_error(&format!("option '{opt}' needs a value")))
+}
+
+/// Parse a number given to an option, or exit with a usage error.
+fn number<T: std::str::FromStr>(v: &str, opt: &str) -> T {
+    v.parse().unwrap_or_else(|_| usage_error(&format!("option '{opt}' needs a number, got '{v}'")))
+}
+
+/// Parse `WxH`, each side 1 to 1000.
+fn size(v: &str) -> Option<(u16, u16)> {
+    let (w, h) = v.split_once('x')?;
+    let (w, h) = (w.parse().ok()?, h.parse().ok()?);
+    ((1..=1000).contains(&w) && (1..=1000).contains(&h)).then_some((w, h))
+}
+
 fn parse_args() -> Opts {
     let (cfg, mut warnings) = config::path().map(|p| config::load(&p)).unwrap_or_default();
     let theme = cfg.theme.as_deref().and_then(|n| {
@@ -80,15 +103,12 @@ fn parse_args() -> Opts {
                 println!("xtop {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
-            "-d" | "--delay" => o.delay = clamp_delay(it.next().and_then(|v| v.parse().ok()).unwrap_or(1000)),
+            "-d" | "--delay" => o.delay = clamp_delay(number(&value(&mut it, &a), &a)),
             "--theme" => {
-                let n = it.next().unwrap_or_default();
+                let n = value(&mut it, &a);
                 match theme::theme_by_name(&n) {
                     Some(i) => o.theme = i,
-                    None => {
-                        eprintln!("unknown theme '{n}', see xtop --list-themes");
-                        std::process::exit(2);
-                    }
+                    None => usage_error(&format!("unknown theme '{n}', see xtop --list-themes")),
                 }
             }
             "--list-themes" => {
@@ -99,16 +119,12 @@ fn parse_args() -> Opts {
             "--tree" => o.tree = true,
             "--no-mouse" => o.mouse = false,
             "--snapshot" => {
-                let v = it.next().unwrap_or_default();
-                let (w, h) = v.split_once('x').unwrap_or(("160", "48"));
-                o.snapshot = Some((w.parse().unwrap_or(160), h.parse().unwrap_or(48)));
+                let v = value(&mut it, &a);
+                o.snapshot = Some(size(&v).unwrap_or_else(|| usage_error(&format!("option '--snapshot' needs a size like 160x48, got '{v}'"))));
             }
-            "--keys" => o.keys = it.next().unwrap_or_default(),
-            "--bench" => o.bench = Some(it.next().and_then(|v| v.parse().ok()).unwrap_or(200)),
-            other => {
-                eprintln!("unknown option '{other}'\n\n{HELP}");
-                std::process::exit(2);
-            }
+            "--keys" => o.keys = value(&mut it, &a),
+            "--bench" => o.bench = Some(number::<u32>(&value(&mut it, &a), &a).max(1)),
+            other => usage_error(&format!("unknown option '{other}'")),
         }
     }
     o
@@ -134,7 +150,13 @@ fn main() -> io::Result<()> {
 }
 
 fn run_tui(app: &mut App) -> io::Result<()> {
-    let mut terminal = ratatui::init();
+    // ratatui::init panics without a terminal (xtop | less, cron, ssh without -t)
+    let tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 };
+    if !tty {
+        eprintln!("xtop: needs a terminal; for text output use --snapshot <WxH>");
+        std::process::exit(1);
+    }
+    let mut terminal = ratatui::try_init()?;
     if app.mouse {
         execute!(io::stdout(), EnableMouseCapture)?;
     }
@@ -259,4 +281,18 @@ fn bench(app: &mut App, n: u32) -> io::Result<()> {
     println!("render frame:  {:>8.0} us", us(t_draw));
     println!("total / frame: {:>8.0} us", us(t_collect + t_rows + t_draw));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_and_delays() {
+        assert_eq!(size("160x48"), Some((160, 48)));
+        for bad in ["80x", "x24", "0x10", "10x0", "2000x10", "80*24", ""] {
+            assert_eq!(size(bad), None, "{bad}");
+        }
+        assert_eq!((clamp_delay(0), clamp_delay(500), clamp_delay(u64::MAX)), (250, 500, 10_000));
+    }
 }

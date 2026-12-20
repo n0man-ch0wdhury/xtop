@@ -755,10 +755,10 @@ impl ProcStat {
         if read_into("/etc/passwd", buf) {
             for line in String::from_utf8_lossy(buf).lines() {
                 let mut it = line.split(':');
-                if let (Some(name), _, Some(uid)) = (it.next(), it.next(), it.next()) {
-                    if let Ok(uid) = uid.parse::<u32>() {
-                        self.users.entry(uid).or_insert_with(|| name.to_string());
-                    }
+                if let (Some(name), _, Some(uid)) = (it.next(), it.next(), it.next())
+                    && let Ok(uid) = uid.parse::<u32>()
+                {
+                    self.users.entry(uid).or_insert_with(|| name.to_string());
                 }
             }
         }
@@ -946,12 +946,12 @@ impl System {
         self.net.update(&mut buf, dt);
         self.disk.update_io(&mut buf, dt);
         self.procs.update(&mut buf, &mut path, self.mem.total, dt);
-        if self.tick % 5 == 0 {
+        if self.tick.is_multiple_of(5) {
             self.disk.update_mounts(&mut buf);
             self.hw.update_battery();
             self.cpu.update_freq(&mut path, &mut buf);
         }
-        if self.tick % 2 == 0 {
+        if self.tick.is_multiple_of(2) {
             self.hw.update_sensors(&mut buf);
         }
         self.hw.update_gpus();
