@@ -1,0 +1,109 @@
+# novatop
+
+A fast, modern terminal system monitor for Linux, written in Rust. It combines the
+useful parts of `top`, `htop`, `ptop` and `btop++` in one small binary.
+
+![novatop](screenshot.png)
+
+## Features
+
+| Area | What you get | Inspired by |
+| --- | --- | --- |
+| CPU | Total usage history as a braille graph, per-core meters (a compact heat strip on many-core machines), user / sys / iowait split, average frequency, load average, uptime | btop++, top |
+| Memory | Used / cache / free meters, swap, usage history graph | btop++, htop |
+| Disks | Usage per mounted block filesystem, read and write throughput with history | btop++ |
+| Network | Download graph above, upload mirrored below, auto-scaled, totals since boot, busiest interface | btop++, ptop |
+| Sensors | hwmon / thermal-zone temperatures, battery level and charging state, AMD GPU (sysfs), NVIDIA GPU (via `nvidia-smi`) | btop++ |
+| Processes | PID, user, priority, nice, threads, VIRT, RES, state, CPU%, MEM%, CPU time, full command line | top, htop |
+| Sort and search | Sort by any column (keys or click the header), reverse, live filter by name, command, user or PID | htop, ptop |
+| Tree view | Parent / child tree with guides, sorted within each level | htop |
+| Actions | Signal menu (TERM, KILL, INT, HUP, QUIT, STOP, CONT, USR1, USR2), renice up and down | htop, top |
+| Details | Per-process popup with parent, exe, cwd, state, age, full command line | ptop |
+| UI | Rounded panels, truecolor gradients, 5 themes, full mouse support, pause, adjustable refresh | btop++ |
+| Kernel threads | Hidden by default, `K` toggles them | htop |
+
+## Install
+
+```sh
+cargo build --release
+./target/release/novatop
+```
+
+`.cargo/config.toml` builds with `-C target-cpu=native` for the machine you compile on.
+Delete that file if you need a binary you can copy to other CPUs.
+
+## Keys
+
+| Key | Action |
+| --- | --- |
+| Up Down PgUp PgDn Home End, mouse wheel | move the selection |
+| `/` or F3 | filter (Enter keeps it, Esc clears it) |
+| `t` or F5 | process tree |
+| `c` `m` `p` `n` `u` `e` | sort by CPU, memory, PID, name, user, CPU time |
+| `r` | reverse sort |
+| `k`, Del or F9 | signal menu |
+| `[` `]` (or F7 F8) | lower / raise nice value |
+| Enter | process details |
+| Space | pause updates |
+| `+` `-` | slower / faster refresh |
+| `T` | next theme |
+| `K` | show or hide kernel threads |
+| `?` | help |
+| `q` or Ctrl-C | quit |
+
+## Options
+
+```
+-d, --delay <ms>       refresh interval (default 1000, minimum 250)
+    --theme <name>     nova | tokyo | gruvbox | nord | mono
+    --tree             start in tree view
+    --no-mouse         do not capture the mouse
+    --snapshot <WxH>   print one frame as ANSI text and exit
+    --keys <list>      with --snapshot, keys to press first (for example t,down,enter)
+    --bench <N>        headless timing of N collect + sort + render cycles
+```
+
+## Why it is fast
+
+- **No libraries between you and the kernel.** All data comes from `/proc` and `/sys`,
+  parsed as bytes with one reused buffer per refresh. There is no `sysinfo` dependency.
+- **Work done once.** Owner and command line of a process are read when it first appears;
+  later refreshes only read `/proc/<pid>/stat`. Mount usage, battery and CPU frequency refresh
+  every fifth tick.
+- **Cheap data structures.** Processes live in a map with a multiplicative integer hasher.
+  Tree guides are stored as a bit mask per row and expanded only for visible rows.
+- **Redraw only when something changed.** The loop blocks until the next tick or input event, and
+  ratatui sends only the cells that differ from the previous frame.
+- **Release profile:** `opt-level = 3`, fat LTO, one codegen unit, `panic = "abort"`, stripped,
+  native CPU tuning.
+
+Measured on a 2-core VM with 70 processes (release build):
+
+| Measurement | Result |
+| --- | --- |
+| Collect all of `/proc` | 0.4 to 0.5 ms |
+| Sort and filter | about 2 microseconds |
+| Render a 200x60 frame | 0.3 to 0.4 ms |
+| Peak memory (RSS) | 3.9 MB |
+| CPU used while idle at the 1 s refresh | about 0.1% of one core |
+| Binary size | about 0.9 MB |
+
+Process count dominates: collection cost grows linearly with the number of processes.
+
+## Tested, and not tested
+
+Tested: unit tests (`cargo test`), a pseudo-terminal run with keyboard and mouse input, signal and
+renice actions on a real process, rendering at 16 terminal sizes from 1x1 to 300x90 in a build with
+overflow checks, and values cross-checked against `free` and `df`.
+
+Not tested: temperature sensors, battery, AMD and NVIDIA GPU panels. The VM used for development has
+none of them, so those code paths are written from the kernel and driver documentation and have
+not run against real hardware.
+
+## Limits and ideas
+
+- Linux only for now. macOS and BSD would need new collectors.
+- No per-process disk or network I/O, and no Intel GPU support.
+- Settings are not saved between runs; use the command-line options.
+- Possible next steps: profile-guided optimization (PGO), a config file, per-process I/O from
+  `/proc/<pid>/io`, a container-aware mode.
