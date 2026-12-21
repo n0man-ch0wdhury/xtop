@@ -345,7 +345,8 @@ fn draw_cpu(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
             }
             let y = inner.y + row;
             if col == 0 {
-                put(buf, bx, y, 3, &format!("{i:>3}"), Style::new().fg(th.dim));
+                let n = c.core_ids.get(i).map_or(i, |&n| n as usize);
+                put(buf, bx, y, 3, &format!("{n:>3}"), Style::new().fg(th.dim));
             }
             let lvl = ((u / 100.0).clamp(0.0, 1.0) * 7.0).round() as usize;
             buf[(bx + 4 + col * 2, y)].set_char(LEVELS[lvl]).set_fg(th.ramp(u / 100.0));
@@ -355,7 +356,8 @@ fn draw_cpu(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
             let (col, row) = (i as u16 / inner.height, i as u16 % inner.height);
             let x = bx + col * COL_W;
             let y = inner.y + row;
-            put(buf, x, y, 2, &format!("{i:>2}"), Style::new().fg(th.dim));
+            let n = c.core_ids.get(i).map_or(i, |&n| n as usize);
+            put(buf, x, y, 2, &format!("{n:>2}"), Style::new().fg(th.dim));
             hbar(buf, x + 3, y, 8, u / 100.0, th, &ramp);
             put(buf, x + 12, y, 4, &format!("{u:>3.0}%"), Style::new().fg(th.ramp(u / 100.0)));
         }

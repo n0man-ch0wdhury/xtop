@@ -112,11 +112,16 @@ pub struct CpuStat {
     pub system: f32,
     pub iowait: f32,
     pub cores: Vec<f32>,
+    /// Kernel CPU number of each entry in `cores` and `freq_mhz`. They differ from the
+    /// position when some CPUs are offline: /proc/stat then lists only the online ones.
+    pub core_ids: Vec<u32>,
     pub freq_mhz: Vec<u32>,
     pub hist: Hist,
     pub load: [f32; 3],
     pub uptime: f64,
-    prev: Vec<[u64; 8]>,
+    /// Previous counters: `prev[0]` for the total, `prev[n + 1]` for CPU n.
+    /// `None` until a CPU has been seen, and again while it is offline.
+    prev: Vec<Option<[u64; 8]>>,
 }
 
 impl CpuStat {
@@ -141,19 +146,31 @@ impl CpuStat {
     }
 
     fn update(&mut self, buf: &mut Vec<u8>) {
-        if !read_into("/proc/stat", buf) {
-            return;
+        if read_into("/proc/stat", buf) {
+            self.ingest(buf);
         }
-        let mut idx = 0usize;
+    }
+
+    /// Parse /proc/stat text.
+    fn ingest(&mut self, buf: &[u8]) {
+        self.cores.clear();
+        self.core_ids.clear();
+        let mut seen_total = false;
         for line in buf.split(|&b| b == b'\n') {
             if !line.starts_with(b"cpu") {
-                if idx > 0 {
+                if seen_total {
                     break;
                 }
                 continue;
             }
             let mut it = fields(line);
-            it.next();
+            // "cpu" is the total, "cpuN" is CPU number N
+            let id = match &it.next().unwrap_or_default()[3..] {
+                b"" => None,
+                n if n.iter().all(u8::is_ascii_digit) => Some(parse_u64(n) as u32),
+                _ => continue,
+            };
+            let idx = id.map_or(0, |n| n as usize + 1);
             let mut cur = [0u64; 8];
             for slot in cur.iter_mut() {
                 match it.next() {
@@ -162,26 +179,33 @@ impl CpuStat {
                 }
             }
             if self.prev.len() <= idx {
-                self.prev.resize(idx + 1, [0; 8]);
+                self.prev.resize(idx + 1, None);
             }
             let p = self.prev[idx];
-            let d: Vec2 = Vec2::new(cur, p);
-            if idx == 0 {
-                self.total = d.busy_pct();
-                self.user = d.pct(&[0, 1]);
-                self.system = d.pct(&[2, 5, 6]);
-                self.iowait = d.pct(&[4]);
-            } else {
-                if self.cores.len() < idx {
-                    self.cores.resize(idx, 0.0);
+            // with no previous sample (first read, or a CPU just back online) the delta is zero
+            let d: Vec2 = Vec2::new(cur, p.unwrap_or(cur));
+            match id {
+                None => {
+                    seen_total = true;
+                    self.total = d.busy_pct();
+                    self.user = d.pct(&[0, 1]);
+                    self.system = d.pct(&[2, 5, 6]);
+                    self.iowait = d.pct(&[4]);
                 }
-                self.cores[idx - 1] = d.busy_pct();
+                Some(n) => {
+                    self.cores.push(d.busy_pct());
+                    self.core_ids.push(n);
+                }
             }
-            self.prev[idx] = cur;
-            idx += 1;
+            self.prev[idx] = Some(cur);
         }
-        self.ncpu = idx.saturating_sub(1).max(1);
-        self.cores.truncate(self.ncpu);
+        // forget counters of CPUs that went offline, so they start fresh when they return
+        for (i, slot) in self.prev.iter_mut().enumerate().skip(1) {
+            if !self.core_ids.contains(&(i as u32 - 1)) {
+                *slot = None;
+            }
+        }
+        self.ncpu = self.cores.len().max(1);
         self.hist.push(self.total);
     }
 
@@ -201,13 +225,11 @@ impl CpuStat {
     }
 
     fn update_freq(&mut self, path: &mut String, buf: &mut Vec<u8>) {
-        self.freq_mhz.resize(self.ncpu, 0);
-        for i in 0..self.ncpu {
+        self.freq_mhz.clear();
+        for &n in &self.core_ids {
             path.clear();
-            let _ = write!(path, "/sys/devices/system/cpu/cpu{i}/cpufreq/scaling_cur_freq");
-            if read_into(path, buf) {
-                self.freq_mhz[i] = (parse_u64(buf) / 1000) as u32;
-            }
+            let _ = write!(path, "/sys/devices/system/cpu/cpu{n}/cpufreq/scaling_cur_freq");
+            self.freq_mhz.push(if read_into(path, buf) { (parse_u64(buf) / 1000) as u32 } else { 0 });
         }
     }
 
@@ -304,6 +326,28 @@ impl MemStat {
 
 // -------------------------------------------------------------------- disks
 
+/// /proc/mounts writes space, tab, newline and backslash in paths as `\040`, `\011`,
+/// `\012` and `\134`. Turn every such octal escape back into its byte.
+fn unescape_mount(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let oct = b.get(i + 1..i + 4).filter(|d| b[i] == b'\\' && d.iter().all(|c| (b'0'..=b'7').contains(c)));
+        match oct {
+            Some(d) => {
+                out.push(d.iter().fold(0u8, |n, c| n.wrapping_mul(8) + (c - b'0')));
+                i += 4;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[derive(Clone)]
 pub struct Mount {
     pub dev: String,
@@ -356,7 +400,7 @@ impl DiskStat {
             if out.iter().any(|m| m.dev == dev && dev.starts_with('/')) {
                 continue;
             }
-            let mp = mp.replace("\\040", " ");
+            let mp = unescape_mount(mp);
             let Ok(c) = std::ffi::CString::new(mp.clone()) else { continue };
             let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
             if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
@@ -1038,6 +1082,38 @@ mod tests {
         assert_eq!(calls.get(), 3, "each new name is checked once");
         d.ingest_io(&diskstats(&[("sda", 4, 2), ("sda1", 4, 2)]), 1.0, whole);
         assert_eq!(d.io.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["sda"], "sdb was unplugged");
+    }
+
+    #[test]
+    fn mount_paths_are_unescaped() {
+        assert_eq!(unescape_mount(r"/mnt/My\040Disk\011x\134y\012z"), "/mnt/My Disk\tx\\y\nz");
+        assert_eq!(unescape_mount(r"/plain/\0x/end\"), r"/plain/\0x/end\", "not an escape: left alone");
+        assert_eq!(unescape_mount(r"/m\303\251dia"), "/média", "multi-byte UTF-8");
+    }
+
+    fn stat(cores: &[(u32, u64, u64)]) -> Vec<u8> {
+        let (busy, idle) = cores.iter().fold((0, 0), |(b, i), c| (b + c.1, i + c.2));
+        let mut s = format!("cpu  {busy} 0 0 {idle} 0 0 0 0 0 0\n");
+        for (n, b, i) in cores {
+            let _ = writeln!(s, "cpu{n} {b} 0 0 {i} 0 0 0 0 0 0");
+        }
+        s.push_str("intr 1 2 3\nctxt 99\n");
+        s.into_bytes()
+    }
+
+    #[test]
+    fn cores_keep_their_numbers_when_some_are_offline() {
+        let mut c = CpuStat::default();
+        c.ingest(&stat(&[(0, 0, 0), (1, 0, 0), (2, 0, 0), (3, 0, 0)]));
+        // cpu1 goes offline: cpu2 and cpu3 must keep their own numbers and counters
+        c.ingest(&stat(&[(0, 10, 90), (2, 50, 50), (3, 100, 0)]));
+        assert_eq!((c.ncpu, c.core_ids.as_slice()), (3, &[0, 2, 3][..]));
+        assert_eq!(c.cores, [10.0, 50.0, 100.0]);
+        assert!((c.total - 100.0 * 160.0 / 300.0).abs() < 1e-3);
+        // cpu1 comes back with counters that do not follow on from before
+        c.ingest(&stat(&[(0, 20, 180), (1, 5, 5), (2, 100, 100), (3, 100, 100)]));
+        assert_eq!(c.core_ids, [0, 1, 2, 3]);
+        assert_eq!(c.cores, [10.0, 0.0, 50.0, 0.0]);
     }
 
     #[test]
