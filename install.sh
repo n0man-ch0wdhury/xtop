@@ -41,7 +41,7 @@ main() {
     trap 'exit 1' HUP INT TERM
 
     say "downloading $ref"
-    curl -fsSL "$REPO/archive/$ref.tar.gz" -o "$tmp/xtop.tar.gz" || die "download failed"
+    curl --proto '=https' --tlsv1.2 -fsSL "$REPO/archive/$ref.tar.gz" -o "$tmp/xtop.tar.gz" || die "download failed"
     mkdir "$tmp/src"
     tar -xzf "$tmp/xtop.tar.gz" -C "$tmp/src" --strip-components=1
 
