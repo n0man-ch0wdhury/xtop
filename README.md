@@ -15,6 +15,8 @@ useful parts of `top`, `htop`, `ptop` and `btop++` in one small binary.
 | Network | Download graph above, upload mirrored below, auto-scaled, totals since boot, busiest interface | btop++, ptop |
 | Sensors | hwmon / thermal-zone temperatures, battery level and charging state, AMD GPU (sysfs), NVIDIA GPU (via `nvidia-smi`) | btop++ |
 | Processes | PID, user, priority, nice, threads, VIRT, RES, state, CPU%, MEM%, CPU time, full command line | top, htop |
+| Process disk I/O | READ and WRITE per second for each process, hidden until you press `i`, `R` or `W` | htop |
+| Pressure | How long tasks were stalled waiting for CPU, memory or disk, from the kernel's pressure stall information | htop |
 | Sort and search | Sort by any column (keys or click the header), reverse, live filter by name, command, user or PID | htop, ptop |
 | Tree view | Parent / child tree with guides, sorted within each level | htop |
 | Actions | Signal menu (TERM, KILL, INT, HUP, QUIT, STOP, CONT, USR1, USR2), renice up and down | htop, top |
@@ -57,6 +59,8 @@ Delete that file if you need a binary you can copy to other CPUs.
 | `/` or F3 | filter (Enter keeps it, Esc clears it) |
 | `t` or F5 | process tree |
 | `c` `m` `p` `n` `u` `e` | sort by CPU, memory, PID, name, user, CPU time |
+| `i` | show or hide disk reads and writes per process |
+| `R` `W` | sort by disk reads, writes (shows them if hidden) |
 | `r` | reverse sort |
 | `k`, Del or F9 | signal menu |
 | `[` `]` (or F7 F8) | lower / raise nice value |
@@ -68,6 +72,17 @@ Delete that file if you need a binary you can copy to other CPUs.
 | `?` | help |
 | `q` or Ctrl-C | quit |
 
+## Disk I/O and stalls
+
+READ and WRITE are bytes per second that really reached the disk, so data served from the page
+cache does not count. `-` means the kernel does not let you read it: without root you normally see
+only your own processes. When a process collects a finished child, the kernel adds the child's
+total to the parent, which can show as a short spike on a shell or build tool.
+
+`stall` in the CPU, Memory and Disks panels is the share of the last 10 seconds in which at least
+one task was waiting for that resource. A high value means something is being held up, even when
+the usage figures look fine. It is hidden when the kernel does not provide `/proc/pressure`.
+
 ## Options
 
 ```
@@ -77,7 +92,7 @@ Delete that file if you need a binary you can copy to other CPUs.
     --tree             start in tree view
     --no-mouse         do not capture the mouse
     --snapshot <WxH>   print one frame as ANSI text and exit
-    --keys <list>      with --snapshot, keys to press first (for example t,down,enter)
+    --keys <list>      with --snapshot or --bench, keys to press first (for example t,down,enter)
     --bench <N>        headless timing of N collect + sort + render cycles
 ```
 
@@ -117,7 +132,7 @@ Command-line options override the file. Only the theme is saved by xtop itself.
   parsed as bytes with one reused buffer per refresh. There is no `sysinfo` dependency.
 - **Work done once.** Owner and command line of a process are read when it first appears;
   later refreshes only read `/proc/<pid>/stat`. Mount usage, battery and CPU frequency refresh
-  every fifth tick.
+  every fifth tick. Per-process disk I/O is only read while its columns are shown.
 - **Cheap data structures.** Processes live in a map with a multiplicative integer hasher.
   Tree guides are stored as a bit mask per row and expanded only for visible rows.
 - **Redraw only when something changed.** The loop blocks until the next tick or input event, and
@@ -154,10 +169,9 @@ checked), discrete or multiple AMD GPUs, and AMD GPU usage under heavy load.
 ## Limits and ideas
 
 - Linux only for now. macOS and BSD would need new collectors.
-- No per-process disk or network I/O, and no Intel GPU support.
+- No per-process network I/O, and no Intel GPU support.
 - Only the theme is saved automatically; other settings are edited in the config file.
-- Possible next steps: profile-guided optimization (PGO), per-process I/O from
-  `/proc/<pid>/io`, a container-aware mode.
+- Possible next steps: profile-guided optimization (PGO), a container-aware mode.
 
 ## License
 

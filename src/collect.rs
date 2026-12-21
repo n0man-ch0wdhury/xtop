@@ -748,7 +748,52 @@ impl HwStat {
     }
 }
 
+// ----------------------------------------------------------------- pressure
+
+/// Share of the last 10 seconds in which at least one task was stalled waiting for the
+/// resource, in percent. `None` when the kernel has no pressure stall information.
+#[derive(Default)]
+pub struct Pressure {
+    pub cpu: Option<f32>,
+    pub mem: Option<f32>,
+    pub io: Option<f32>,
+}
+
+impl Pressure {
+    fn update(&mut self, buf: &mut Vec<u8>) {
+        let mut read = |path: &str| if read_into(path, buf) { parse_pressure(buf) } else { None };
+        self.cpu = read("/proc/pressure/cpu");
+        self.mem = read("/proc/pressure/memory");
+        self.io = read("/proc/pressure/io");
+    }
+}
+
+/// The `avg10` value of the `some` line of a /proc/pressure file.
+fn parse_pressure(buf: &[u8]) -> Option<f32> {
+    let line = std::str::from_utf8(buf).ok()?.lines().find_map(|l| l.strip_prefix("some "))?;
+    line.split_ascii_whitespace().find_map(|f| f.strip_prefix("avg10="))?.parse().ok()
+}
+
 // ---------------------------------------------------------------- processes
+
+/// Disk traffic of one process: totals from /proc/<pid>/io, and rates once two samples exist.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProcIo {
+    pub read: u64,
+    pub written: u64,
+    /// Bytes read and written per second.
+    pub rates: Option<(f64, f64)>,
+}
+
+impl ProcIo {
+    /// Parse /proc/<pid>/io text. `prev` is the sample taken `dt` seconds earlier.
+    fn parse(buf: &[u8], prev: Option<ProcIo>, dt: f64) -> Option<ProcIo> {
+        let value = |key: &[u8]| buf.split(|&b| b == b'\n').find_map(|l| l.strip_prefix(key)).map(parse_u64);
+        let (read, written) = (value(b"read_bytes: ")?, value(b"write_bytes: ")?);
+        let rate = |new: u64, old: u64| new.saturating_sub(old) as f64 / dt;
+        Some(ProcIo { read, written, rates: prev.map(|p| (rate(read, p.read), rate(written, p.written))) })
+    }
+}
 
 pub struct Proc {
     pub pid: u32,
@@ -766,6 +811,8 @@ pub struct Proc {
     pub start: u64,
     pub cpu: f32,
     pub mem: f32,
+    /// `None` when I/O is not being collected or the kernel does not let us read it.
+    pub io: Option<ProcIo>,
     prev_ticks: u64,
     epoch: u32,
 }
@@ -776,7 +823,7 @@ impl Proc {
     pub fn fake(pid: u32, ppid: u32, name: &str, cpu: f32) -> Self {
         Proc {
             pid, ppid, uid: 0, name: name.into(), cmd: name.into(), state: b'S', nice: 0, pri: 20, threads: 1,
-            virt: 0, rss: 0, ticks: 0, start: pid as u64, cpu, mem: 0.0, prev_ticks: 0, epoch: 0,
+            virt: 0, rss: 0, ticks: 0, start: pid as u64, cpu, mem: 0.0, io: None, prev_ticks: 0, epoch: 0,
         }
     }
 }
@@ -787,6 +834,8 @@ pub struct ProcStat {
     pub users: FastMap<u32, String>,
     pub total_threads: u32,
     pub running: u32,
+    /// When per-process I/O was last sampled; `None` while it is switched off.
+    io_last: Option<Instant>,
     epoch: u32,
     page: u64,
     tck: f64,
@@ -900,6 +949,7 @@ impl ProcStat {
                             pid, ppid, uid, name, cmd, state, nice, pri, threads: nthr, virt, rss, ticks, start,
                             cpu: 0.0,
                             mem: rss as f32 * 100.0 / mt,
+                            io: None,
                             prev_ticks: ticks,
                             epoch,
                         },
@@ -910,6 +960,36 @@ impl ProcStat {
         self.map.retain(|_, p| p.epoch == epoch);
         self.total_threads = threads;
         self.running = running;
+        if self.io_on() {
+            self.sample_io(buf, path);
+        }
+    }
+
+    pub fn io_on(&self) -> bool {
+        self.io_last.is_some()
+    }
+
+    /// Switch per-process I/O on or off. It costs one more file per process and refresh, so it
+    /// is only collected while shown. Switching on takes the first sample right away.
+    pub fn set_io(&mut self, on: bool) {
+        self.io_last = None;
+        for p in self.map.values_mut() {
+            p.io = None;
+        }
+        if on {
+            self.sample_io(&mut Vec::with_capacity(256), &mut String::with_capacity(32));
+        }
+    }
+
+    fn sample_io(&mut self, buf: &mut Vec<u8>, path: &mut String) {
+        let now = Instant::now();
+        let dt = self.io_last.map_or(1.0, |t| now.duration_since(t).as_secs_f64().max(0.001));
+        self.io_last = Some(now);
+        for p in self.map.values_mut() {
+            path.clear();
+            let _ = write!(path, "/proc/{}/io", p.pid);
+            p.io = if read_into(path, buf) { ProcIo::parse(buf, p.io, dt) } else { None };
+        }
     }
 }
 
@@ -942,6 +1022,7 @@ pub struct System {
     pub kernel: String,
     pub cpu: CpuStat,
     pub mem: MemStat,
+    pub pressure: Pressure,
     pub disk: DiskStat,
     pub net: NetStat,
     pub hw: HwStat,
@@ -959,6 +1040,7 @@ impl System {
             kernel: read_string("/proc/sys/kernel/osrelease").unwrap_or_default(),
             cpu: CpuStat::default(),
             mem: MemStat::default(),
+            pressure: Pressure::default(),
             disk: DiskStat::default(),
             net: NetStat::default(),
             hw: HwStat::default(),
@@ -987,6 +1069,7 @@ impl System {
         self.cpu.update(&mut buf);
         self.cpu.update_load(&mut buf);
         self.mem.update(&mut buf);
+        self.pressure.update(&mut buf);
         self.net.update(&mut buf, dt);
         self.disk.update_io(&mut buf, dt);
         self.procs.update(&mut buf, &mut path, self.mem.total, dt);
@@ -1114,6 +1197,38 @@ mod tests {
         c.ingest(&stat(&[(0, 20, 180), (1, 5, 5), (2, 100, 100), (3, 100, 100)]));
         assert_eq!(c.core_ids, [0, 1, 2, 3]);
         assert_eq!(c.cores, [10.0, 0.0, 50.0, 0.0]);
+    }
+
+    #[test]
+    fn pressure_reads_the_some_line() {
+        let text = b"some avg10=12.34 avg60=5.00 avg300=1.00 total=99\nfull avg10=3.00 avg60=0.00 avg300=0.00 total=9\n";
+        assert_eq!(parse_pressure(text), Some(12.34));
+        assert_eq!(parse_pressure(b"full avg10=3.00 avg60=0.00\n"), None);
+        assert_eq!(parse_pressure(b""), None);
+    }
+
+    #[test]
+    fn process_io_rates() {
+        let text = |r: u64, w: u64| format!("rchar: 9\nwchar: 9\nsyscr: 1\nsyscw: 1\nread_bytes: {r}\nwrite_bytes: {w}\ncancelled_write_bytes: 7\n");
+        let a = ProcIo::parse(text(1000, 500).as_bytes(), None, 1.0).unwrap();
+        assert_eq!(a, ProcIo { read: 1000, written: 500, rates: None }, "no rate from the first sample");
+        let b = ProcIo::parse(text(5000, 500).as_bytes(), Some(a), 2.0).unwrap();
+        assert_eq!(b.rates, Some((2000.0, 0.0)));
+        assert_eq!(ProcIo::parse(b"rchar: 9\n", Some(b), 1.0), None);
+    }
+
+    #[test]
+    fn process_io_is_collected_only_while_on() {
+        let me = std::process::id();
+        let mut s = System::new();
+        assert!(s.procs.map[&me].io.is_none());
+        s.procs.set_io(true);
+        assert_eq!(s.procs.map[&me].io.map(|io| io.rates), Some(None));
+        s.refresh();
+        assert!(s.procs.map[&me].io.unwrap().rates.is_some());
+        s.procs.set_io(false);
+        s.refresh();
+        assert!(s.procs.map.values().all(|p| p.io.is_none()));
     }
 
     #[test]

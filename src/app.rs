@@ -1,8 +1,9 @@
-use crate::collect::{FastMap, Proc, System};
+use crate::collect::{FastMap, Proc, ProcStat, System};
 use crate::config;
 use crate::theme::{self, Theme};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
+use std::cmp::Ordering;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -18,12 +19,18 @@ pub enum SortKey {
     Cpu,
     Mem,
     Time,
+    Read,
+    Write,
     Name,
 }
 
 impl SortKey {
     pub fn default_desc(self) -> bool {
-        matches!(self, SortKey::Cpu | SortKey::Mem | SortKey::Res | SortKey::Virt | SortKey::Time | SortKey::Threads)
+        !matches!(self, SortKey::Pid | SortKey::User | SortKey::Pri | SortKey::Nice | SortKey::Name)
+    }
+    /// Sorting by these needs the per-process I/O columns.
+    fn is_io(self) -> bool {
+        matches!(self, SortKey::Read | SortKey::Write)
     }
     pub fn label(self) -> &'static str {
         match self {
@@ -37,6 +44,8 @@ impl SortKey {
             SortKey::Cpu => "CPU%",
             SortKey::Mem => "MEM%",
             SortKey::Time => "TIME+",
+            SortKey::Read => "READ",
+            SortKey::Write => "WRITE",
             SortKey::Name => "COMMAND",
         }
     }
@@ -78,6 +87,9 @@ pub struct App {
     pub sys: System,
     pub rows: Vec<Row>,
     pub sel: Option<u32>,
+    /// The selection stays on its process once the user has picked or acted on one. Until then,
+    /// and after a new sort, it stays on the first row so the top of the list is in view.
+    follow: bool,
     pub scroll: usize,
     pub sort: SortKey,
     pub desc: bool,
@@ -104,6 +116,7 @@ impl App {
             sys: System::new(),
             rows: Vec::new(),
             sel: None,
+            follow: false,
             scroll: 0,
             sort: SortKey::Cpu,
             desc: true,
@@ -143,80 +156,17 @@ impl App {
     // ------------------------------------------------------- row building
 
     pub fn rebuild(&mut self) {
-        let map = &self.sys.procs.map;
-        let (sort, desc) = (self.sort, self.desc);
-        let hide_k = self.hide_kthreads;
-        let users = &self.sys.procs.users;
-        let cmp = |a: &&Proc, b: &&Proc| {
-            use std::cmp::Ordering::Equal;
-            let o = match sort {
-                SortKey::Pid => a.pid.cmp(&b.pid),
-                SortKey::User => users.get(&a.uid).cmp(&users.get(&b.uid)),
-                SortKey::Pri => a.pri.cmp(&b.pri),
-                SortKey::Nice => a.nice.cmp(&b.nice),
-                SortKey::Threads => a.threads.cmp(&b.threads),
-                SortKey::Virt => a.virt.cmp(&b.virt),
-                SortKey::Res => a.rss.cmp(&b.rss),
-                SortKey::Cpu => a.cpu.partial_cmp(&b.cpu).unwrap_or(Equal),
-                SortKey::Mem => a.mem.partial_cmp(&b.mem).unwrap_or(Equal),
-                SortKey::Time => a.ticks.cmp(&b.ticks),
-                SortKey::Name => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
-            };
-            let o = if desc { o.reverse() } else { o };
-            o.then(a.pid.cmp(&b.pid))
-        };
-
+        let view = View { procs: &self.sys.procs, sort: self.sort, desc: self.desc, hide_kthreads: self.hide_kthreads };
         self.rows.clear();
         if self.filter.is_empty() && self.tree {
-            let mut kids: FastMap<u32, Vec<&Proc>> = FastMap::default();
-            let mut roots: Vec<&Proc> = Vec::new();
-            for p in map.values().filter(|p| !(hide_k && is_kthread(p))) {
-                if p.ppid != 0 && p.ppid != p.pid && map.contains_key(&p.ppid) {
-                    kids.entry(p.ppid).or_default().push(p);
-                } else {
-                    roots.push(p);
-                }
-            }
-            for v in kids.values_mut() {
-                v.sort_unstable_by(cmp);
-            }
-            roots.sort_unstable_by(cmp);
-            fn walk(p: &Proc, depth: u8, mask: u64, last: bool, kids: &FastMap<u32, Vec<&Proc>>, out: &mut Vec<Row>) {
-                out.push(Row { pid: p.pid, depth, mask, last });
-                if let Some(ch) = kids.get(&p.pid) {
-                    if depth >= 60 {
-                        return;
-                    }
-                    let child_mask = if depth >= 1 && last { mask | (1u64 << (depth - 1)) } else { mask };
-                    for (i, c) in ch.iter().enumerate() {
-                        walk(c, depth + 1, child_mask, i + 1 == ch.len(), kids, out);
-                    }
-                }
-            }
-            let n = roots.len();
-            for (i, r) in roots.iter().enumerate() {
-                walk(r, 0, 0, i + 1 == n, &kids, &mut self.rows);
-            }
+            view.tree_rows(&mut self.rows);
         } else {
-            let q = self.filter.to_ascii_lowercase();
-            let mut v: Vec<&Proc> = map
-                .values()
-                .filter(|p| !(hide_k && is_kthread(p)))
-                .filter(|p| {
-                    q.is_empty()
-                        || contains_ci(&p.name, &q)
-                        || contains_ci(&p.cmd, &q)
-                        || users.get(&p.uid).is_some_and(|u| contains_ci(u, &q))
-                        || p.pid.to_string() == q
-                })
-                .collect();
-            v.sort_unstable_by(cmp);
-            self.rows.extend(v.iter().map(|p| Row { pid: p.pid, depth: 0, mask: 0, last: false }));
+            view.flat_rows(&self.filter.to_ascii_lowercase(), &mut self.rows);
         }
 
-        // keep the selection on the same pid, fall back to the first row
+        // keep a picked selection on the same pid, fall back to the first row
         match self.sel {
-            Some(pid) if self.rows.iter().any(|r| r.pid == pid) => {}
+            Some(pid) if self.follow && self.rows.iter().any(|r| r.pid == pid) => {}
             _ => self.sel = self.rows.first().map(|r| r.pid),
         }
     }
@@ -231,6 +181,7 @@ impl App {
         }
         let i = (self.sel_index() as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize;
         self.sel = Some(self.rows[i].pid);
+        self.follow = true;
     }
 
     /// Called by the renderer so the selected row is always visible.
@@ -253,11 +204,27 @@ impl App {
     }
 
     fn set_sort(&mut self, key: SortKey) {
+        if key.is_io() && !self.sys.procs.io_on() {
+            self.show_io(true);
+        }
         if self.sort == key {
             self.desc = !self.desc;
         } else {
             self.sort = key;
             self.desc = key.default_desc();
+        }
+        self.follow = false;
+        self.rebuild();
+    }
+
+    /// Show or hide the READ and WRITE columns. A sort that would lose its column goes back to CPU.
+    fn show_io(&mut self, on: bool) {
+        self.sys.procs.set_io(on);
+        self.flash(if on { "disk I/O shown, - means no permission" } else { "disk I/O hidden" });
+        if !on && self.sort.is_io() {
+            self.sort = SortKey::Cpu;
+            self.desc = true;
+            self.follow = false;
         }
         self.rebuild();
     }
@@ -281,6 +248,7 @@ impl App {
     fn renice(&mut self, delta: i32) {
         let Some(p) = self.selected() else { return };
         let (pid, pname, nice) = (p.pid, p.name.clone(), p.nice);
+        self.follow = true; // a second press must reach the same process
         let new = (nice + delta).clamp(-20, 19);
         let r = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as _, new) };
         if r == 0 {
@@ -299,6 +267,7 @@ impl App {
                     .unwrap_or_else(|_| "-".into())
             };
             self.mode = Mode::Detail { pid, cwd: link("cwd"), exe: link("exe") };
+            self.follow = true;
         }
     }
 
@@ -417,13 +386,18 @@ impl App {
             KeyCode::Char('n') => self.set_sort(SortKey::Name),
             KeyCode::Char('u') => self.set_sort(SortKey::User),
             KeyCode::Char('e') => self.set_sort(SortKey::Time),
+            KeyCode::Char('R') => self.set_sort(SortKey::Read),
+            KeyCode::Char('W') => self.set_sort(SortKey::Write),
+            KeyCode::Char('i') => self.show_io(!self.sys.procs.io_on()),
             KeyCode::Char('r') => {
                 self.desc = !self.desc;
+                self.follow = false;
                 self.rebuild();
             }
             KeyCode::Char('k') | KeyCode::F(9) | KeyCode::Delete => {
                 if let Some(p) = self.selected() {
                     self.mode = Mode::Kill { sel: 0, pid: p.pid, start: p.start };
+                    self.follow = true;
                 }
             }
             KeyCode::Char('[') | KeyCode::F(7) => self.renice(-1),
@@ -481,11 +455,97 @@ impl App {
                     let idx = self.scroll + (m.row - a.y) as usize;
                     if let Some(r) = self.rows.get(idx) {
                         self.sel = Some(r.pid);
+                        self.follow = true;
                     }
                 }
             }
             _ => {}
         }
+    }
+}
+
+/// The settings that decide which processes are listed, and in what order.
+struct View<'a> {
+    procs: &'a ProcStat,
+    sort: SortKey,
+    desc: bool,
+    hide_kthreads: bool,
+}
+
+impl<'a> View<'a> {
+    fn order(&self, a: &Proc, b: &Proc) -> Ordering {
+        let users = &self.procs.users;
+        let rates = |p: &Proc| p.io.and_then(|io| io.rates);
+        let o = match self.sort {
+            SortKey::Pid => a.pid.cmp(&b.pid),
+            SortKey::User => users.get(&a.uid).cmp(&users.get(&b.uid)),
+            SortKey::Pri => a.pri.cmp(&b.pri),
+            SortKey::Nice => a.nice.cmp(&b.nice),
+            SortKey::Threads => a.threads.cmp(&b.threads),
+            SortKey::Virt => a.virt.cmp(&b.virt),
+            SortKey::Res => a.rss.cmp(&b.rss),
+            SortKey::Cpu => a.cpu.total_cmp(&b.cpu),
+            SortKey::Mem => a.mem.total_cmp(&b.mem),
+            SortKey::Time => a.ticks.cmp(&b.ticks),
+            // unknown counts as less than zero
+            SortKey::Read => rates(a).map_or(-1.0, |r| r.0).total_cmp(&rates(b).map_or(-1.0, |r| r.0)),
+            SortKey::Write => rates(a).map_or(-1.0, |r| r.1).total_cmp(&rates(b).map_or(-1.0, |r| r.1)),
+            SortKey::Name => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+        };
+        let o = if self.desc { o.reverse() } else { o };
+        o.then(a.pid.cmp(&b.pid))
+    }
+
+    fn listed(&self) -> impl Iterator<Item = &'a Proc> {
+        let hide = self.hide_kthreads;
+        self.procs.map.values().filter(move |p| !(hide && is_kthread(p)))
+    }
+
+    /// Every process whose name, command, user or PID matches the lower-case `query`.
+    fn flat_rows(&self, query: &str, out: &mut Vec<Row>) {
+        let matches = |p: &&Proc| {
+            query.is_empty()
+                || contains_ci(&p.name, query)
+                || contains_ci(&p.cmd, query)
+                || self.procs.users.get(&p.uid).is_some_and(|u| contains_ci(u, query))
+                || p.pid.to_string() == query
+        };
+        let mut v: Vec<&Proc> = self.listed().filter(matches).collect();
+        v.sort_unstable_by(|a, b| self.order(a, b));
+        out.extend(v.iter().map(|p| Row { pid: p.pid, depth: 0, mask: 0, last: false }));
+    }
+
+    /// Children below their parent, sorted within each level.
+    fn tree_rows(&self, out: &mut Vec<Row>) {
+        let mut kids: FastMap<u32, Vec<&Proc>> = FastMap::default();
+        let mut roots: Vec<&Proc> = Vec::new();
+        for p in self.listed() {
+            if p.ppid != 0 && p.ppid != p.pid && self.procs.map.contains_key(&p.ppid) {
+                kids.entry(p.ppid).or_default().push(p);
+            } else {
+                roots.push(p);
+            }
+        }
+        for v in kids.values_mut() {
+            v.sort_unstable_by(|a, b| self.order(a, b));
+        }
+        roots.sort_unstable_by(|a, b| self.order(a, b));
+        let n = roots.len();
+        for (i, r) in roots.iter().enumerate() {
+            push_subtree(r, 0, 0, i + 1 == n, &kids, out);
+        }
+    }
+}
+
+fn push_subtree(p: &Proc, depth: u8, mask: u64, last: bool, kids: &FastMap<u32, Vec<&Proc>>, out: &mut Vec<Row>) {
+    out.push(Row { pid: p.pid, depth, mask, last });
+    let Some(ch) = kids.get(&p.pid) else { return };
+    if depth >= 60 {
+        return;
+    }
+    let child_mask = if depth >= 1 && last { mask | (1u64 << (depth - 1)) } else { mask };
+    for (i, c) in ch.iter().enumerate() {
+        push_subtree(c, depth + 1, child_mask, i + 1 == ch.len(), kids, out);
     }
 }
 
@@ -552,6 +612,26 @@ mod tests {
     }
 
     #[test]
+    fn sorts_by_disk_io_and_falls_back_when_hidden() {
+        // pids above the kernel's limit, so sampling /proc finds nothing for them
+        const P: u32 = 1 << 30;
+        let mut a = with_procs((1..=3).map(|i| Proc::fake(P + i, 0, "x", i as f32)).collect());
+        press(&mut a, KeyCode::Char('W'));
+        assert!(a.sys.procs.io_on(), "sorting by writes shows the columns");
+        for (i, rates) in [(1, (5.0, 0.0)), (2, (0.0, 9.0))] {
+            let io = crate::collect::ProcIo { read: 0, written: 0, rates: Some(rates) };
+            a.sys.procs.map.get_mut(&(P + i)).unwrap().io = Some(io);
+        }
+        a.rebuild();
+        assert_eq!(pids(&a), [P + 2, P + 1, P + 3], "a process we cannot read comes last");
+        press(&mut a, KeyCode::Char('R'));
+        assert_eq!(pids(&a), [P + 1, P + 2, P + 3]);
+        press(&mut a, KeyCode::Char('i'));
+        assert!(!a.sys.procs.io_on() && a.sort == SortKey::Cpu);
+        assert_eq!(pids(&a), [P + 3, P + 2, P + 1]);
+    }
+
+    #[test]
     fn tree_nests_children_under_parents() {
         let mut a = with_procs(vec![
             Proc::fake(1, 0, "init", 0.0),
@@ -579,6 +659,23 @@ mod tests {
         press(&mut a, KeyCode::Home);
         press(&mut a, KeyCode::Up);
         assert_eq!(a.sel, Some(4));
+    }
+
+    #[test]
+    fn selection_stays_on_top_until_a_process_is_picked() {
+        let mut a = with_procs((11..=13).map(|p| Proc::fake(p, 0, "x", p as f32)).collect());
+        let busy = |a: &mut App, pid: u32, cpu: f32| {
+            a.sys.procs.map.get_mut(&pid).unwrap().cpu = cpu;
+            a.rebuild();
+            a.sel
+        };
+        assert_eq!(busy(&mut a, 11, 50.0), Some(11), "nothing picked: the first row");
+        press(&mut a, KeyCode::Enter);
+        press(&mut a, KeyCode::Esc);
+        assert_eq!(busy(&mut a, 12, 60.0), Some(11), "looked at details: that process");
+        press(&mut a, KeyCode::Char('p'));
+        press(&mut a, KeyCode::Char('c'));
+        assert_eq!(a.sel, Some(12), "a new sort goes back to the top");
     }
 
     fn sleeper() -> std::process::Child {

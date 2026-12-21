@@ -1,5 +1,5 @@
-use crate::app::{App, Mode, SIGNALS, SortKey};
-use crate::collect::clk_tck;
+use crate::app::{App, Mode, Row, SIGNALS, SortKey};
+use crate::collect::{Proc, clk_tck};
 use crate::theme::{self, Theme};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -177,6 +177,13 @@ fn meter_line(
     put_right(buf, r.x + r.width, y, value, Style::new().fg(th.fg));
 }
 
+/// Pressure for a panel title: how much of the last 10 seconds tasks spent waiting.
+fn stall(pct: Option<f32>, th: &Theme) -> Option<Span<'static>> {
+    let pct = pct?;
+    let color = if pct < 1.0 { th.dim } else { th.ramp(pct / 40.0) };
+    Some(Span::styled(format!("  stall {pct:.0}%"), Style::new().fg(color)))
+}
+
 // -------------------------------------------------------------------- layout
 
 fn paint_bg(f: &mut Frame, a: Rect, th: &Theme) {
@@ -302,7 +309,9 @@ fn draw_cpu(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
     if let Some(mhz) = c.avg_freq_mhz() {
         right.push(Span::styled(format!("  {:.2} GHz", mhz as f32 / 1000.0), Style::new().fg(th.dim)));
     }
-    let block = panel(th, "CPU", Some(trunc(&c.model, (a.width as usize).saturating_sub(24))), right);
+    right.extend(stall(app.sys.pressure.cpu, th));
+    let right_w: usize = right.iter().map(|s| s.content.chars().count()).sum();
+    let block = panel(th, "CPU", Some(trunc(&c.model, (a.width as usize).saturating_sub(right_w + 12))), right);
     let inner = block.inner(a);
     f.render_widget(block, a);
     if inner.width < 10 || inner.height < 2 {
@@ -369,7 +378,8 @@ fn draw_cpu(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
 fn draw_mem(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
     let m = &app.sys.mem;
     let pct = m.used() as f32 * 100.0 / m.total.max(1) as f32;
-    let right = vec![Span::styled(format!("{pct:.0}% of {}", fmt_bytes(m.total)), Style::new().fg(th.dim))];
+    let mut right = vec![Span::styled(format!("{pct:.0}% of {}", fmt_bytes(m.total)), Style::new().fg(th.dim))];
+    right.extend(stall(app.sys.pressure.mem, th));
     let block = panel(th, "Memory", None, right);
     let inner = block.inner(a);
     f.render_widget(block, a);
@@ -406,12 +416,13 @@ fn draw_mem(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
 
 fn draw_disks(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
     let d = &app.sys.disk;
-    let right = vec![
+    let mut right = vec![
         Span::styled("R ", Style::new().fg(th.dim)),
         Span::styled(fmt_rate(d.r_rate), Style::new().fg(th.rgb(th.rx))),
         Span::styled("  W ", Style::new().fg(th.dim)),
         Span::styled(fmt_rate(d.w_rate), Style::new().fg(th.rgb(th.tx))),
     ];
+    right.extend(stall(app.sys.pressure.io, th));
     let block = panel(th, "Disks", None, right);
     let inner = block.inner(a);
     f.render_widget(block, a);
@@ -545,7 +556,7 @@ struct Col {
     key: Option<SortKey>,
 }
 
-fn columns(width: u16) -> Vec<Col> {
+fn columns(width: u16, io: bool) -> Vec<Col> {
     let c = |title, w, right, key| Col { title, w, right, key };
     let mut v = vec![c("PID", 7, true, Some(SortKey::Pid)), c("USER", 9, false, Some(SortKey::User))];
     if width >= 100 {
@@ -558,12 +569,19 @@ fn columns(width: u16) -> Vec<Col> {
     v.push(c("S", 1, false, None));
     v.push(c("CPU%", 6, true, Some(SortKey::Cpu)));
     v.push(c("MEM%", 5, true, Some(SortKey::Mem)));
-    v.push(c("TIME+", 8, true, Some(SortKey::Time)));
+    // on a narrow terminal the I/O columns take the place of the CPU time
+    if !io || width >= 90 {
+        v.push(c("TIME+", 8, true, Some(SortKey::Time)));
+    }
+    if io {
+        v.push(c("READ", 6, true, Some(SortKey::Read)));
+        v.push(c("WRITE", 6, true, Some(SortKey::Write)));
+    }
     v
 }
 
-fn draw_procs(f: &mut Frame, a: Rect, app: &mut App, th: &Theme) {
-    let arrow = if app.desc { "▼" } else { "▲" };
+/// Right side of the panel title: how many processes, in what order, and what is switched on.
+fn procs_status(app: &App, arrow: &str, th: &Theme) -> Vec<Span<'static>> {
     let mut right = vec![
         Span::styled(format!("{} shown", app.rows.len()), Style::new().fg(th.dim)),
         Span::styled(format!("  sort {} {arrow}", app.sort.label()), Style::new().fg(th.fg)),
@@ -580,26 +598,18 @@ fn draw_procs(f: &mut Frame, a: Rect, app: &mut App, th: &Theme) {
     if app.paused {
         right.push(Span::styled("  paused", Style::new().fg(th.ramp(0.9))));
     }
-    let block = panel(th, "Processes", None, right);
-    let inner = block.inner(a);
-    f.render_widget(block, a);
-    if inner.height < 2 {
-        return;
-    }
+    right
+}
 
-    let cols = columns(inner.width);
-    let fixed: u16 = cols.iter().map(|c| c.w + 1).sum();
-    let cmd_x = inner.x + 1 + fixed;
-    let cmd_w = (inner.x + inner.width).saturating_sub(cmd_x + 1);
-
-    // header row + recorded click targets
+/// Column titles. Records where they are, so a click can sort by them.
+fn draw_procs_header(buf: &mut Buffer, inner: Rect, app: &mut App, cols: &[Col], arrow: &str, th: &Theme) {
+    let (cmd_x, cmd_w) = command_column(inner, cols);
     app.header_cols.clear();
     let hdr_y = inner.y;
-    let buf = f.buffer_mut();
     let hl = Style::new().fg(th.dim).add_modifier(Modifier::BOLD);
     let hs = Style::new().fg(th.badge_fg).bg(th.accent).add_modifier(Modifier::BOLD);
     let mut x = inner.x + 1;
-    for c in &cols {
+    for c in cols {
         let active = c.key == Some(app.sort);
         let mut t = c.title.to_string();
         if active {
@@ -620,44 +630,107 @@ fn draw_procs(f: &mut Frame, a: Rect, app: &mut App, th: &Theme) {
     let t = if active { format!("COMMAND{arrow}") } else { "COMMAND".to_string() };
     put(buf, cmd_x, hdr_y, cmd_w, &t, if active { hs } else { hl });
     app.header_cols.push((cmd_x, inner.x + inner.width, SortKey::Name));
+}
 
-    // rows
+/// Where the command column starts, and how wide it is.
+fn command_column(inner: Rect, cols: &[Col]) -> (u16, u16) {
+    let x = inner.x + 1 + cols.iter().map(|c| c.w + 1).sum::<u16>();
+    (x, (inner.x + inner.width).saturating_sub(x + 1))
+}
+
+/// Text and colour of one cell.
+fn cell(c: &Col, p: &Proc, app: &App, th: &Theme) -> (String, Color) {
+    let rates = p.io.and_then(|io| io.rates);
+    match c.title {
+        "PID" => (p.pid.to_string(), th.fg),
+        "USER" => (trunc(&app.sys.procs.user(p.uid), c.w as usize), if p.uid == 0 { th.ramp(0.85) } else { th.dim }),
+        "PRI" => (p.pri.to_string(), th.dim),
+        "NI" => (p.nice.to_string(), if p.nice < 0 { th.ramp(0.7) } else if p.nice > 0 { th.accent } else { th.dim }),
+        "THR" => (p.threads.to_string(), th.dim),
+        "VIRT" => (fmt_bytes(p.virt), th.dim),
+        "RES" => (fmt_bytes(p.rss), th.fg),
+        "S" => (
+            (p.state as char).to_string(),
+            match p.state {
+                b'R' => th.ramp(0.0),
+                b'D' => th.ramp(0.6),
+                b'Z' => th.ramp(1.0),
+                b'T' | b't' => th.accent,
+                _ => th.dim,
+            },
+        ),
+        "CPU%" => (format!("{:.1}", p.cpu), if p.cpu < 0.05 { th.dim } else { th.ramp(p.cpu / 100.0) }),
+        "MEM%" => (format!("{:.1}", p.mem), if p.mem < 0.05 { th.dim } else { th.ramp(p.mem / 25.0) }),
+        "READ" => rate_cell(rates.map(|r| r.0), th.rgb(th.rx), th),
+        "WRITE" => rate_cell(rates.map(|r| r.1), th.rgb(th.tx), th),
+        _ => (fmt_cpu_time(p.ticks, clk_tck()), th.dim),
+    }
+}
+
+fn rate_cell(rate: Option<f64>, color: Color, th: &Theme) -> (String, Color) {
+    match rate {
+        None => ("-".into(), th.faint),
+        Some(r) if r < 1.0 => ("0".into(), th.dim),
+        Some(r) => (fmt_bytes(r as u64), color),
+    }
+}
+
+/// Command column: tree guides, program name, then arguments.
+fn draw_command(buf: &mut Buffer, (cmd_x, cmd_w): (u16, u16), y: u16, row: &Row, p: &Proc, selected: bool, th: &Theme) {
+    let mut cx = cmd_x;
+    let bg = |s: Style| if selected { s.bg(th.sel_bg) } else { s };
+    if row.depth > 0 {
+        let mut prefix = String::new();
+        for d in 1..row.depth {
+            prefix.push_str(if row.mask & (1 << (d - 1)) != 0 { "   " } else { "│  " });
+        }
+        prefix.push_str(if row.last { "└─ " } else { "├─ " });
+        let w = prefix.chars().count() as u16;
+        put(buf, cx, y, cmd_w, &prefix, bg(Style::new().fg(th.faint)));
+        cx += w;
+    }
+    let remaining = (cmd_x + cmd_w).saturating_sub(cx);
+    let (exe, args) = if p.cmd.is_empty() {
+        (format!("[{}]", p.name), "")
+    } else {
+        match p.cmd.split_once(' ') {
+            Some((e, rest)) => (e.rsplit('/').next().unwrap_or(e).to_string(), rest),
+            None => (p.cmd.rsplit('/').next().unwrap_or(&p.cmd).to_string(), ""),
+        }
+    };
+    let (lx, _) = buf.set_stringn(cx, y, &exe, remaining as usize, bg(Style::new().fg(th.fg).add_modifier(Modifier::BOLD)));
+    if !args.is_empty() && lx + 2 < cmd_x + cmd_w {
+        buf.set_stringn(lx + 1, y, args, (cmd_x + cmd_w - lx - 1) as usize, bg(Style::new().fg(th.dim)));
+    }
+}
+
+fn draw_procs(f: &mut Frame, a: Rect, app: &mut App, th: &Theme) {
+    let arrow = if app.desc { "▼" } else { "▲" };
+    let block = panel(th, "Processes", None, procs_status(app, arrow, th));
+    let inner = block.inner(a);
+    f.render_widget(block, a);
+    if inner.height < 2 {
+        return;
+    }
+
+    let cols = columns(inner.width, app.sys.procs.io_on());
+    let command = command_column(inner, &cols);
+    let buf = f.buffer_mut();
+    draw_procs_header(buf, inner, app, &cols, arrow, th);
+
     let list = app.list_area;
-    let sel_style = Style::new().bg(th.sel_bg);
-    let tck = clk_tck();
     let end = (app.scroll + list.height as usize).min(app.rows.len());
     for (vi, row) in app.rows[app.scroll..end].iter().enumerate() {
         let y = list.y + vi as u16;
         let Some(p) = app.sys.procs.map.get(&row.pid) else { continue };
         let selected = app.sel == Some(row.pid);
         if selected {
-            buf.set_style(Rect::new(inner.x, y, inner.width, 1), sel_style);
+            buf.set_style(Rect::new(inner.x, y, inner.width, 1), Style::new().bg(th.sel_bg));
             put(buf, inner.x, y, 1, "▎", Style::new().fg(th.accent).bg(th.sel_bg));
         }
         let mut x = inner.x + 1;
         for c in &cols {
-            let (text, color): (String, Color) = match c.title {
-                "PID" => (p.pid.to_string(), th.fg),
-                "USER" => (trunc(&app.sys.procs.user(p.uid), c.w as usize), if p.uid == 0 { th.ramp(0.85) } else { th.dim }),
-                "PRI" => (p.pri.to_string(), th.dim),
-                "NI" => (p.nice.to_string(), if p.nice < 0 { th.ramp(0.7) } else if p.nice > 0 { th.accent } else { th.dim }),
-                "THR" => (p.threads.to_string(), th.dim),
-                "VIRT" => (fmt_bytes(p.virt), th.dim),
-                "RES" => (fmt_bytes(p.rss), th.fg),
-                "S" => (
-                    (p.state as char).to_string(),
-                    match p.state {
-                        b'R' => th.ramp(0.0),
-                        b'D' => th.ramp(0.6),
-                        b'Z' => th.ramp(1.0),
-                        b'T' | b't' => th.accent,
-                        _ => th.dim,
-                    },
-                ),
-                "CPU%" => (format!("{:.1}", p.cpu), if p.cpu < 0.05 { th.dim } else { th.ramp(p.cpu / 100.0) }),
-                "MEM%" => (format!("{:.1}", p.mem), if p.mem < 0.05 { th.dim } else { th.ramp(p.mem / 25.0) }),
-                _ => (fmt_cpu_time(p.ticks, tck), th.dim),
-            };
+            let (text, color) = cell(c, p, app, th);
             let mut st = Style::new().fg(color);
             if selected {
                 st = st.bg(th.sel_bg);
@@ -666,32 +739,7 @@ fn draw_procs(f: &mut Frame, a: Rect, app: &mut App, th: &Theme) {
             put(buf, tx, y, c.w, &text, st);
             x += c.w + 1;
         }
-        // command column: tree guides, program name, then arguments
-        let mut cx = cmd_x;
-        let bg = |s: Style| if selected { s.bg(th.sel_bg) } else { s };
-        if app.tree && app.filter.is_empty() && row.depth > 0 {
-            let mut prefix = String::new();
-            for d in 1..row.depth {
-                prefix.push_str(if row.mask & (1 << (d - 1)) != 0 { "   " } else { "│  " });
-            }
-            prefix.push_str(if row.last { "└─ " } else { "├─ " });
-            let w = prefix.chars().count() as u16;
-            put(buf, cx, y, cmd_w, &prefix, bg(Style::new().fg(th.faint)));
-            cx += w;
-        }
-        let remaining = (cmd_x + cmd_w).saturating_sub(cx);
-        let (exe, args) = if p.cmd.is_empty() {
-            (format!("[{}]", p.name), "")
-        } else {
-            match p.cmd.split_once(' ') {
-                Some((e, rest)) => (e.rsplit('/').next().unwrap_or(e).to_string(), rest),
-                None => (p.cmd.rsplit('/').next().unwrap_or(&p.cmd).to_string(), ""),
-            }
-        };
-        let (lx, _) = buf.set_stringn(cx, y, &exe, remaining as usize, bg(Style::new().fg(th.fg).add_modifier(Modifier::BOLD)));
-        if !args.is_empty() && lx + 2 < cmd_x + cmd_w {
-            buf.set_stringn(lx + 1, y, args, (cmd_x + cmd_w - lx - 1) as usize, bg(Style::new().fg(th.dim)));
-        }
+        draw_command(buf, command, y, row, p, selected, th);
     }
 
     // scrollbar
@@ -720,7 +768,7 @@ fn draw_footer(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
         f.render_widget(Paragraph::new(line), a);
         return;
     }
-    let hints: [(&str, &str); 12] = [
+    let hints: [(&str, &str); 13] = [
         ("q", "quit"),
         ("/", "filter"),
         ("t", "tree"),
@@ -728,6 +776,7 @@ fn draw_footer(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
         ("[ ]", "nice"),
         ("c m p n u e", "sort"),
         ("r", "reverse"),
+        ("i", "disk I/O"),
         ("T", "theme"),
         ("K", "kthreads"),
         ("Space", "pause"),
@@ -776,11 +825,13 @@ fn popup(f: &mut Frame, area: Rect, th: &Theme, title: &str) -> Rect {
 }
 
 fn draw_help(f: &mut Frame, area: Rect, th: &Theme) {
-    let rows: [(&str, &str); 19] = [
+    let rows: [(&str, &str); 22] = [
         ("↑ ↓ PgUp PgDn Home End", "move the selection (mouse wheel works too)"),
         ("/  or  F3", "filter by name, command, user or PID"),
         ("t  or  F5", "toggle process tree"),
         ("c m p n u e", "sort by CPU, memory, PID, name, user, CPU time"),
+        ("i", "show / hide disk reads and writes per process"),
+        ("R  W", "sort by disk reads / writes"),
         ("r", "reverse sort order (click a column header too)"),
         ("k  Del  F9", "open the signal menu for the selected process"),
         ("[  ]", "lower / raise nice value (needs permission)"),
@@ -793,6 +844,7 @@ fn draw_help(f: &mut Frame, area: Rect, th: &Theme) {
         ("q  Ctrl-C", "quit"),
         ("", ""),
         ("CPU graph", "total usage history, per-core meters on the right"),
+        ("stall", "share of the last 10 s that tasks spent waiting"),
         ("Network", "download above, upload mirrored below"),
         ("Disks", "usage per mount, read (left) and write (right) history"),
         ("Sensors", "GPU, hwmon temperatures and battery when present"),
@@ -878,7 +930,7 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App, pid: u32, cwd: &str, exe: &
     let tck = clk_tck();
     let age = (app.sys.cpu.uptime - p.start as f64 / tck).max(0.0);
     let kv = |k: &str, v: String| Line::from(vec![Span::styled(format!(" {k:<10}"), Style::new().fg(th.dim)), Span::styled(v, Style::new().fg(th.fg))]);
-    let lines = vec![
+    let mut lines = vec![
         kv("parent", format!("{}", p.ppid)),
         kv("user", app.sys.procs.user(p.uid).into_owned()),
         kv("state", format!("{}   threads {}   nice {}   priority {}", p.state as char, p.threads, p.nice, p.pri)),
@@ -890,6 +942,16 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App, pid: u32, cwd: &str, exe: &
         Line::raw(""),
         Line::from(Span::styled(format!(" {}", if p.cmd.is_empty() { format!("[{}]", p.name) } else { p.cmd.clone() }), Style::new().fg(th.accent))),
     ];
+    if app.sys.procs.io_on() {
+        let v = match p.io {
+            Some(io) => {
+                let (r, w) = io.rates.unwrap_or_default();
+                format!("read {} ({})   written {} ({})", fmt_bytes(io.read), fmt_rate(r), fmt_bytes(io.written), fmt_rate(w))
+            }
+            None => "no permission to read it".into(),
+        };
+        lines.insert(5, kv("disk", v));
+    }
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
