@@ -25,7 +25,7 @@ OPTIONS:
       --tree             start in process tree view
       --no-mouse         do not capture the mouse
       --snapshot <WxH>   render a single frame as ANSI text and exit (for docs and tests)
-      --keys <list>      with --snapshot: comma separated keys to press first, e.g. t,down,enter
+      --keys <list>      with --snapshot or --bench: comma separated keys to press first, e.g. t,down,enter
       --bench <N>        run N refresh+render cycles headless and print timings
   -h, --help             show this help
   -V, --version          show the version
@@ -138,7 +138,7 @@ fn main() -> io::Result<()> {
         app.flash(w);
     }
     if let Some(n) = o.bench {
-        return bench(&mut app, n);
+        return bench(&mut app, n, &o.keys);
     }
     match o.snapshot {
         Some((w, h)) => snapshot(&mut app, w, h, &o.keys),
@@ -199,20 +199,8 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut A
     Ok(())
 }
 
-/// Render one frame into an off-screen buffer and print it with ANSI colours.
-fn snapshot(app: &mut App, w: u16, h: u16, keys: &str) -> io::Result<()> {
-    for _ in 0..12 {
-        std::thread::sleep(Duration::from_millis(200));
-        app.refresh();
-    }
-    if let Some(n) = std::env::var("XTOP_FAKE_CORES").ok().and_then(|v| v.parse::<usize>().ok()) {
-        // test hook: pretend the machine has many cores to exercise the CPU panel layout
-        let c = &mut app.sys.cpu;
-        c.ncpu = n;
-        c.cores = (0..n).map(|i| ((i * 37) % 101) as f32).collect();
-        c.core_ids = (0..n as u32).collect();
-        c.freq_mhz = vec![3200; n];
-    }
+/// Press the keys of a comma separated list, as given to `--keys`.
+fn press_keys(app: &mut App, keys: &str) {
     for k in keys.split(',').filter(|k| !k.is_empty()) {
         let code = match k {
             "enter" => KeyCode::Enter,
@@ -229,6 +217,28 @@ fn snapshot(app: &mut App, w: u16, h: u16, keys: &str) -> io::Result<()> {
             _ => continue,
         };
         app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+}
+
+/// Render one frame into an off-screen buffer and print it with ANSI colours.
+fn snapshot(app: &mut App, w: u16, h: u16, keys: &str) -> io::Result<()> {
+    for _ in 0..12 {
+        std::thread::sleep(Duration::from_millis(200));
+        app.refresh();
+    }
+    press_keys(app, keys);
+    if app.sys.procs.io_on() {
+        // a key switched per-process I/O on: rates need a second sample
+        std::thread::sleep(Duration::from_millis(500));
+        app.refresh();
+    }
+    if let Some(n) = std::env::var("XTOP_FAKE_CORES").ok().and_then(|v| v.parse::<usize>().ok()) {
+        // test hook: pretend the machine has many cores to exercise the CPU panel layout
+        let c = &mut app.sys.cpu;
+        c.ncpu = n;
+        c.cores = (0..n).map(|i| ((i * 37) % 101) as f32).collect();
+        c.core_ids = (0..n as u32).collect();
+        c.freq_mhz = vec![3200; n];
     }
     let mut term = Terminal::new(TestBackend::new(w, h)).expect("test backend");
     term.draw(|f| ui::draw(f, app)).expect("draw");
@@ -260,7 +270,8 @@ fn snapshot(app: &mut App, w: u16, h: u16, keys: &str) -> io::Result<()> {
 }
 
 /// Headless timing of the three stages of one frame: collect, sort/filter, render.
-fn bench(app: &mut App, n: u32) -> io::Result<()> {
+fn bench(app: &mut App, n: u32, keys: &str) -> io::Result<()> {
+    press_keys(app, keys);
     let mut term = Terminal::new(TestBackend::new(200, 60)).expect("test backend");
     let (mut t_collect, mut t_rows, mut t_draw) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     for _ in 0..n {
