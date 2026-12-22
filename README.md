@@ -35,6 +35,17 @@ curl -fsSL https://raw.githubusercontent.com/n0man-ch0wdhury/xtop/main/install.s
 It builds from source, so it needs curl, tar, a C compiler and Rust 1.88 or newer. Only the final copy
 uses `sudo`. Run it again to update, and remove xtop with `sudo rm /usr/local/bin/xtop`.
 
+| Distro | Install these first |
+| --- | --- |
+| Arch, Manjaro | `sudo pacman -S --needed curl tar base-devel rust` |
+| Fedora | `sudo dnf install curl tar gcc cargo` |
+| Alpine | `apk add curl tar build-base cargo` (as root) |
+| Debian, Ubuntu | `sudo apt install curl tar build-essential`, and Rust from [rustup.rs](https://rustup.rs) |
+| openSUSE | `sudo zypper install curl tar gcc`, and Rust from [rustup.rs](https://rustup.rs) |
+
+Other distros work the same way with their own package names. If the packaged Rust is older than
+1.88, use rustup.
+
 To install without `sudo`, choose a folder you own:
 
 ```sh
