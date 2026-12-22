@@ -129,6 +129,29 @@ xtop --list-themes | grep solarized
 xtop --theme dracula
 ```
 
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/dracula.png" alt="xtop with the dracula theme"><br><code>dracula</code></td>
+<td width="50%"><img src="docs/screenshots/monokai.png" alt="xtop with the monokai theme"><br><code>monokai</code></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/screenshots/nord.png" alt="xtop with the nord theme"><br><code>nord</code></td>
+<td width="50%"><img src="docs/screenshots/gruvbox.png" alt="xtop with the gruvbox theme"><br><code>gruvbox</code></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/screenshots/tokyo-night.png" alt="xtop with the tokyo-night theme"><br><code>tokyo-night</code></td>
+<td width="50%"><img src="docs/screenshots/solarized-dark.png" alt="xtop with the solarized-dark theme"><br><code>solarized-dark</code></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/screenshots/one-dark.png" alt="xtop with the one-dark theme"><br><code>one-dark</code></td>
+<td width="50%"><img src="docs/screenshots/rose-pine.png" alt="xtop with the rose-pine theme"><br><code>rose-pine</code></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/screenshots/github-light.png" alt="xtop with the github-light theme"><br><code>github-light</code></td>
+<td width="50%"></td>
+</tr>
+</table>
+
 Press `T` in xtop to browse them. Enter saves the theme to `~/.xtop/config`, so it is used next time.
 
 theme.sh is MIT licensed (see `themes/LICENSE-theme.sh`). Each palette belongs to its author; theme.sh
