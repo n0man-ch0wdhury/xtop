@@ -18,7 +18,7 @@ useful parts of `top`, `htop`, `ptop` and `btop++` in one small binary.
 | Process disk I/O | READ and WRITE per second for each process, hidden until you press `i`, `R` or `W` | htop |
 | Pressure | How long tasks were stalled waiting for CPU, memory or disk, from the kernel's pressure stall information | htop |
 | Sort and search | Sort by any column (keys or click the header), reverse, live filter by name, command, user or PID | htop, ptop |
-| Tree view | Parent / child tree with guides, sorted within each level | htop |
+| Tree view | Parent / child tree with guides, sorted within each level, branches fold and unfold | htop |
 | Actions | Signal menu (TERM, KILL, INT, HUP, QUIT, STOP, CONT, USR1, USR2), renice up and down | htop, top |
 | Details | Per-process popup with parent, exe, cwd, state, age, full command line | ptop |
 | UI | Rounded panels, truecolor gradients, 450+ themes with a searchable live-preview picker, full mouse support, pause, adjustable refresh | btop++ |
@@ -69,6 +69,7 @@ Delete that file if you need a binary you can copy to other CPUs.
 | Up Down PgUp PgDn Home End, mouse wheel | move the selection |
 | `/` or F3 | filter (Enter keeps it, Esc clears it) |
 | `t` or F5 | process tree |
+| Left Right | in the tree: fold or unfold a branch; Left on anything else goes to the parent |
 | `c` `m` `p` `n` `u` `e` | sort by CPU, memory, PID, name, user, CPU time |
 | `i` | show or hide disk reads and writes per process |
 | `R` `W` | sort by disk reads, writes (shows them if hidden) |

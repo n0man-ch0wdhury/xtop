@@ -35,6 +35,7 @@ impl Hasher for IdHasher {
     }
 }
 pub type FastMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<IdHasher>>;
+pub type FastSet<T> = std::collections::HashSet<T, BuildHasherDefault<IdHasher>>;
 
 #[derive(Clone, Default)]
 pub struct Hist {

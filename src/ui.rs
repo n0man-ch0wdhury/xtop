@@ -689,7 +689,6 @@ fn draw_command(buf: &mut Buffer, (cmd_x, cmd_w): (u16, u16), y: u16, row: &Row,
         put(buf, cx, y, cmd_w, &prefix, bg(Style::new().fg(th.faint)));
         cx += w;
     }
-    let remaining = (cmd_x + cmd_w).saturating_sub(cx);
     let (exe, args) = if p.cmd.is_empty() {
         (format!("[{}]", p.name), "")
     } else {
@@ -698,7 +697,16 @@ fn draw_command(buf: &mut Buffer, (cmd_x, cmd_w): (u16, u16), y: u16, row: &Row,
             None => (p.cmd.rsplit('/').next().unwrap_or(&p.cmd).to_string(), ""),
         }
     };
-    let (lx, _) = buf.set_stringn(cx, y, &exe, remaining as usize, bg(Style::new().fg(th.fg).add_modifier(Modifier::BOLD)));
+    if row.hidden > 0 {
+        put(buf, cx, y, (cmd_x + cmd_w).saturating_sub(cx), "▸ ", bg(Style::new().fg(th.accent).add_modifier(Modifier::BOLD)));
+        cx += 2;
+    }
+    let remaining = (cmd_x + cmd_w).saturating_sub(cx);
+    let (mut lx, _) = buf.set_stringn(cx, y, &exe, remaining as usize, bg(Style::new().fg(th.fg).add_modifier(Modifier::BOLD)));
+    if row.hidden > 0 && lx + 2 < cmd_x + cmd_w {
+        let count = format!(" +{}", row.hidden);
+        (lx, _) = buf.set_stringn(lx, y, &count, (cmd_x + cmd_w - lx) as usize, bg(Style::new().fg(th.accent)));
+    }
     if !args.is_empty() && lx + 2 < cmd_x + cmd_w {
         buf.set_stringn(lx + 1, y, args, (cmd_x + cmd_w - lx - 1) as usize, bg(Style::new().fg(th.dim)));
     }
@@ -768,10 +776,11 @@ fn draw_footer(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
         f.render_widget(Paragraph::new(line), a);
         return;
     }
-    let hints: [(&str, &str); 13] = [
+    let hints: [(&str, &str); 14] = [
         ("q", "quit"),
         ("/", "filter"),
         ("t", "tree"),
+        ("← →", "fold"),
         ("k", "signal"),
         ("[ ]", "nice"),
         ("c m p n u e", "sort"),
@@ -828,7 +837,7 @@ fn draw_help(f: &mut Frame, area: Rect, th: &Theme) {
     let rows: [(&str, &str); 22] = [
         ("↑ ↓ PgUp PgDn Home End", "move the selection (mouse wheel works too)"),
         ("/  or  F3", "filter by name, command, user or PID"),
-        ("t  or  F5", "toggle process tree"),
+        ("t  F5  ← →", "process tree; ← → fold and unfold a branch"),
         ("c m p n u e", "sort by CPU, memory, PID, name, user, CPU time"),
         ("i", "show / hide disk reads and writes per process"),
         ("R  W", "sort by disk reads / writes"),
