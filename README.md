@@ -32,10 +32,16 @@ Install for all users, to `/usr/local/bin`:
 curl -fsSL https://raw.githubusercontent.com/n0man-ch0wdhury/xtop/main/install.sh | sh
 ```
 
-It builds from source, so it needs curl, tar, a C compiler and Rust 1.88 or newer. Only the final copy
+It downloads the binary of the latest release for x86_64 or ARM64 and checks it against the
+release's `SHA256SUMS`. The binary is static, so it runs on any Linux distro. Only the final copy
 uses `sudo`. Run it again to update, and remove xtop with `sudo rm /usr/local/bin/xtop`.
 
-| Distro | Install these first |
+On other CPUs, or before the first release, it builds from source instead, which needs tar, a C
+compiler and Rust 1.88 or newer. A build of your own is tuned for your CPU and about 20% faster
+than the release binary. To build from source anyway, set `XTOP_SOURCE=1`, or `XTOP_REF` to a
+branch, tag or commit.
+
+| Distro | To build from source, install these first |
 | --- | --- |
 | Arch, Manjaro | `sudo pacman -S --needed curl tar base-devel rust` |
 | Fedora | `sudo dnf install curl tar gcc cargo` |
@@ -51,6 +57,9 @@ To install without `sudo`, choose a folder you own:
 ```sh
 curl -fsSL https://raw.githubusercontent.com/n0man-ch0wdhury/xtop/main/install.sh | XTOP_BIN_DIR="$HOME/.local/bin" sh
 ```
+
+Releases are made by pushing a tag that matches the version in `Cargo.toml`, such as `v0.1.0`.
+The Release workflow builds the binaries and publishes them.
 
 Or build and run it from a checkout without installing:
 
