@@ -1,11 +1,13 @@
 #!/bin/sh
-# Build xtop from source and install it for all users:
+# Install xtop for all users: the prebuilt binary of the latest release, or a build from source
+# when there is none for this machine.
 #
 #   curl -fsSL https://raw.githubusercontent.com/n0man-ch0wdhury/xtop/main/install.sh | sh
 #
 # Environment:
 #   XTOP_BIN_DIR   where to install (default /usr/local/bin)
-#   XTOP_REF       branch, tag or commit to build (default main)
+#   XTOP_REF       build this branch, tag or commit from source instead
+#   XTOP_SOURCE    set to 1 to build the latest code (main) from source
 
 set -eu
 
@@ -46,14 +48,41 @@ detect_distro() {
     done
 }
 
-# Everything runs from main, called on the last line, so a cut-off download does nothing.
-main() {
-    bin_dir=${XTOP_BIN_DIR:-/usr/local/bin}
-    ref=${XTOP_REF:-main}
+# Download the latest release for this CPU into $tmp/xtop and check it.
+# Fails, so the caller builds from source, when there is no binary that fits.
+download_binary() {
+    case $(uname -m) in
+        x86_64 | amd64) arch=x86_64 ;;
+        aarch64 | arm64) arch=aarch64 ;;
+        *)
+            say "no prebuilt binary for $(uname -m)"
+            return 1 ;;
+    esac
+    if ! command -v sha256sum >/dev/null 2>&1; then
+        say "sha256sum is missing, so a download cannot be checked"
+        return 1
+    fi
+    url="$REPO/releases/latest/download"
+    say "downloading the latest release for $arch"
+    if ! curl --proto '=https' --tlsv1.2 -fsSL "$url/xtop-$arch-linux" -o "$tmp/xtop" ||
+        ! curl --proto '=https' --tlsv1.2 -fsSL "$url/SHA256SUMS" -o "$tmp/SHA256SUMS"; then
+        say "no release to download"
+        return 1
+    fi
+    # a wrong checksum means a damaged or altered download: stop rather than build around it
+    want=$(sed -n "s/^\([0-9a-f]\{64\}\)  xtop-$arch-linux\$/\1/p" "$tmp/SHA256SUMS")
+    got=$(sha256sum "$tmp/xtop" | cut -d ' ' -f 1)
+    [ -n "$want" ] && [ "$want" = "$got" ] || die "the downloaded binary does not match its checksum"
+    chmod 755 "$tmp/xtop"
+    if ! "$tmp/xtop" --version >/dev/null 2>&1; then
+        say "the downloaded binary does not run here"
+        return 1
+    fi
+}
 
-    [ "$(uname -s)" = Linux ] || die "only Linux is supported"
-    detect_distro
-    for tool in curl tar cc; do
+# Build $1 (a branch, tag or commit) from source into $tmp/xtop.
+build_from_source() {
+    for tool in tar cc; do
         command -v "$tool" >/dev/null 2>&1 || die "'$tool' is required, try: $packages"
     done
 
@@ -65,18 +94,36 @@ main() {
         die "Rust 1.$MIN_RUST_MINOR or newer is required, found 1.$minor (try: rustup update stable, or install it from https://rustup.rs)"
     fi
 
-    tmp=$(mktemp -d)
-    trap 'rm -rf "$tmp"' EXIT
-    trap 'exit 1' HUP INT TERM
-
-    say "downloading $ref"
-    curl --proto '=https' --tlsv1.2 -fsSL "$REPO/archive/$ref.tar.gz" -o "$tmp/xtop.tar.gz" || die "download failed"
+    say "downloading $1"
+    curl --proto '=https' --tlsv1.2 -fsSL "$REPO/archive/$1.tar.gz" -o "$tmp/xtop.tar.gz" || die "download failed"
     mkdir "$tmp/src"
     tar -xzf "$tmp/xtop.tar.gz" -C "$tmp/src" --strip-components=1
 
     say "building"
     (cd "$tmp/src" && CARGO_TARGET_DIR="$tmp/target" "$cargo" build --release --locked)
-    "$tmp/target/release/xtop" --version >/dev/null || die "the built binary does not run"
+    mv "$tmp/target/release/xtop" "$tmp/xtop"
+    "$tmp/xtop" --version >/dev/null || die "the built binary does not run"
+}
+
+# Everything runs from main, called on the last line, so a cut-off download does nothing.
+main() {
+    bin_dir=${XTOP_BIN_DIR:-/usr/local/bin}
+    ref=${XTOP_REF:-}
+
+    [ "$(uname -s)" = Linux ] || die "only Linux is supported"
+    detect_distro
+    command -v curl >/dev/null 2>&1 || die "'curl' is required, try: $packages"
+
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+
+    if [ -n "$ref" ] || [ "${XTOP_SOURCE:-}" = 1 ]; then
+        build_from_source "${ref:-main}"
+    elif ! download_binary; then
+        say "building from source instead"
+        build_from_source main
+    fi
 
     # ask for root only when the target folder needs it
     sudo=
@@ -87,7 +134,7 @@ main() {
     fi
     # copy next to the target, then rename, so a running xtop can be replaced
     $sudo mkdir -p "$bin_dir"
-    $sudo cp "$tmp/target/release/xtop" "$bin_dir/.xtop.new"
+    $sudo cp "$tmp/xtop" "$bin_dir/.xtop.new"
     $sudo chmod 755 "$bin_dir/.xtop.new"
     $sudo mv -f "$bin_dir/.xtop.new" "$bin_dir/xtop"
 

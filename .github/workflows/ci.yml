@@ -59,6 +59,7 @@ jobs:
       - name: the installer names the right packages when tools are missing
         env:
           HINT: ${{ matrix.hint }}
+          XTOP_SOURCE: "1"
         run: sh install.sh 2>&1 | grep -F "$HINT"
       - name: install the build tools
         run: ${{ matrix.setup }}
