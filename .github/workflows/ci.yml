@@ -36,3 +36,36 @@ jobs:
           toolchain: "1.88"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --locked
+
+  distros:
+    name: install on ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: archlinux:latest
+            hint: pacman -S --needed curl tar base-devel
+            setup: pacman -Syu --noconfirm --needed curl tar base-devel rust
+          - image: fedora:latest
+            hint: dnf install curl tar gcc
+            setup: dnf install -y curl tar gcc cargo
+          - image: alpine:latest
+            hint: apk add curl tar build-base
+            setup: apk add curl tar build-base cargo
+    steps:
+      - uses: actions/checkout@v4
+      - name: the installer names the right packages when tools are missing
+        env:
+          HINT: ${{ matrix.hint }}
+        run: sh install.sh 2>&1 | grep -F "$HINT"
+      - name: install the build tools
+        run: ${{ matrix.setup }}
+      - run: cargo test --locked
+      - name: run the installer
+        env:
+          XTOP_REF: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: sh install.sh
+      - name: render a frame without a terminal
+        run: xtop --snapshot 120x40 > /dev/null
