@@ -16,6 +16,8 @@ jobs:
     name: build ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     strategy:
+      # one architecture failing should not hide whether the other builds
+      fail-fast: false
       matrix:
         include:
           - arch: x86_64
@@ -37,7 +39,8 @@ jobs:
         run: |
           bin="target/$TARGET/release/xtop"
           file "$bin"
-          file "$bin" | grep -Eq 'static(-pie)? linked'
+          # "statically linked", or "static-pie linked" for a position-independent one
+          file "$bin" | grep -Eq '(statically|static-pie) linked'
           "$bin" --version
           "$bin" --snapshot 120x40 > /dev/null
           cp "$bin" "xtop-${{ matrix.arch }}-linux"
