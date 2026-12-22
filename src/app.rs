@@ -1,4 +1,4 @@
-use crate::collect::{FastMap, Proc, ProcStat, System};
+use crate::collect::{FastMap, FastSet, Proc, ProcStat, System};
 use crate::config;
 use crate::theme::{self, Theme};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -81,6 +81,10 @@ pub struct Row {
     pub depth: u8,
     pub mask: u64,
     pub last: bool,
+    /// In the tree: the process has children.
+    pub kids: bool,
+    /// In the tree: processes hidden below this one because its branch is folded.
+    pub hidden: u32,
 }
 
 pub struct App {
@@ -94,6 +98,8 @@ pub struct App {
     pub sort: SortKey,
     pub desc: bool,
     pub tree: bool,
+    /// Folded tree branches, by pid and start time so a reused pid does not inherit it.
+    folded: FastSet<(u32, u64)>,
     pub hide_kthreads: bool,
     pub filter: String,
     pub mode: Mode,
@@ -121,6 +127,7 @@ impl App {
             sort: SortKey::Cpu,
             desc: true,
             tree: false,
+            folded: FastSet::default(),
             hide_kthreads: true,
             filter: String::new(),
             mode: Mode::Normal,
@@ -156,7 +163,9 @@ impl App {
     // ------------------------------------------------------- row building
 
     pub fn rebuild(&mut self) {
-        let view = View { procs: &self.sys.procs, sort: self.sort, desc: self.desc, hide_kthreads: self.hide_kthreads };
+        let procs = &self.sys.procs;
+        self.folded.retain(|&(pid, start)| procs.map.get(&pid).is_some_and(|p| p.start == start));
+        let view = View { procs, sort: self.sort, desc: self.desc, hide_kthreads: self.hide_kthreads, folded: &self.folded };
         self.rows.clear();
         if self.filter.is_empty() && self.tree {
             view.tree_rows(&mut self.rows);
@@ -227,6 +236,34 @@ impl App {
             self.follow = false;
         }
         self.rebuild();
+    }
+
+    /// Left in the tree: fold the selected branch, or go up to the parent.
+    fn fold(&mut self) {
+        let Some(row) = self.rows.get(self.sel_index()).copied() else { return };
+        let Some(p) = self.selected() else { return };
+        let (key, ppid) = ((p.pid, p.start), p.ppid);
+        self.follow = true;
+        if row.kids && row.hidden == 0 {
+            self.folded.insert(key);
+            self.rebuild();
+        } else if row.depth > 0 {
+            self.sel = Some(ppid);
+        }
+    }
+
+    /// Right in the tree: unfold the selected branch.
+    fn unfold(&mut self) {
+        let Some(p) = self.selected() else { return };
+        let key = (p.pid, p.start);
+        self.follow = true;
+        if self.folded.remove(&key) {
+            self.rebuild();
+        }
+    }
+
+    fn tree_shown(&self) -> bool {
+        self.tree && self.filter.is_empty()
     }
 
     // ------------------------------------------------------------ actions
@@ -380,6 +417,8 @@ impl App {
                 self.tree = !self.tree;
                 self.rebuild();
             }
+            KeyCode::Left if self.tree_shown() => self.fold(),
+            KeyCode::Right if self.tree_shown() => self.unfold(),
             KeyCode::Char('c') => self.set_sort(SortKey::Cpu),
             KeyCode::Char('m') => self.set_sort(SortKey::Mem),
             KeyCode::Char('p') => self.set_sort(SortKey::Pid),
@@ -470,6 +509,7 @@ struct View<'a> {
     sort: SortKey,
     desc: bool,
     hide_kthreads: bool,
+    folded: &'a FastSet<(u32, u64)>,
 }
 
 impl<'a> View<'a> {
@@ -512,7 +552,7 @@ impl<'a> View<'a> {
         };
         let mut v: Vec<&Proc> = self.listed().filter(matches).collect();
         v.sort_unstable_by(|a, b| self.order(a, b));
-        out.extend(v.iter().map(|p| Row { pid: p.pid, depth: 0, mask: 0, last: false }));
+        out.extend(v.iter().map(|p| Row { pid: p.pid, depth: 0, mask: 0, last: false, kids: false, hidden: 0 }));
     }
 
     /// Children below their parent, sorted within each level.
@@ -532,20 +572,28 @@ impl<'a> View<'a> {
         roots.sort_unstable_by(|a, b| self.order(a, b));
         let n = roots.len();
         for (i, r) in roots.iter().enumerate() {
-            push_subtree(r, 0, 0, i + 1 == n, &kids, out);
+            self.push_subtree(r, 0, 0, i + 1 == n, &kids, out);
+        }
+    }
+
+    fn push_subtree(&self, p: &Proc, depth: u8, mask: u64, last: bool, kids: &FastMap<u32, Vec<&Proc>>, out: &mut Vec<Row>) {
+        let ch = kids.get(&p.pid).filter(|_| depth < 60);
+        let folded = ch.is_some() && self.folded.contains(&(p.pid, p.start));
+        let hidden = if folded { descendants(p.pid, kids, depth) } else { 0 };
+        out.push(Row { pid: p.pid, depth, mask, last, kids: ch.is_some(), hidden });
+        let Some(ch) = ch.filter(|_| !folded) else { return };
+        let child_mask = if depth >= 1 && last { mask | (1u64 << (depth - 1)) } else { mask };
+        for (i, c) in ch.iter().enumerate() {
+            self.push_subtree(c, depth + 1, child_mask, i + 1 == ch.len(), kids, out);
         }
     }
 }
 
-fn push_subtree(p: &Proc, depth: u8, mask: u64, last: bool, kids: &FastMap<u32, Vec<&Proc>>, out: &mut Vec<Row>) {
-    out.push(Row { pid: p.pid, depth, mask, last });
-    let Some(ch) = kids.get(&p.pid) else { return };
-    if depth >= 60 {
-        return;
-    }
-    let child_mask = if depth >= 1 && last { mask | (1u64 << (depth - 1)) } else { mask };
-    for (i, c) in ch.iter().enumerate() {
-        push_subtree(c, depth + 1, child_mask, i + 1 == ch.len(), kids, out);
+/// How many processes are below `pid`, down to the depth the tree shows.
+fn descendants(pid: u32, kids: &FastMap<u32, Vec<&Proc>>, depth: u8) -> u32 {
+    match kids.get(&pid) {
+        Some(ch) if depth < 60 => ch.iter().map(|c| 1 + descendants(c.pid, kids, depth + 1)).sum(),
+        _ => 0,
     }
 }
 
@@ -676,6 +724,38 @@ mod tests {
         press(&mut a, KeyCode::Char('p'));
         press(&mut a, KeyCode::Char('c'));
         assert_eq!(a.sel, Some(12), "a new sort goes back to the top");
+    }
+
+    #[test]
+    fn tree_branches_fold_and_unfold() {
+        let mut a = with_procs(vec![
+            Proc::fake(1, 0, "init", 0.0),
+            Proc::fake(5, 1, "sshd", 3.0),
+            Proc::fake(6, 5, "zsh", 2.0),
+            Proc::fake(9, 6, "vim", 1.0),
+            Proc::fake(7, 1, "cron", 1.0),
+        ]);
+        press(&mut a, KeyCode::Char('t'));
+        let shown = |a: &App| a.rows.iter().map(|r| (r.pid, r.hidden)).collect::<Vec<_>>();
+        a.sel = Some(5);
+        press(&mut a, KeyCode::Left);
+        assert_eq!(shown(&a), [(1, 0), (5, 2), (7, 0)], "sshd hides zsh and vim");
+        press(&mut a, KeyCode::Left);
+        assert_eq!(a.sel, Some(1), "Left on a folded branch goes to the parent");
+        a.sys.procs.map.get_mut(&9).unwrap().cpu = 99.0;
+        a.rebuild();
+        assert_eq!(shown(&a)[1], (5, 2), "stays folded across refreshes");
+        a.sel = Some(5);
+        press(&mut a, KeyCode::Right);
+        assert_eq!(shown(&a).len(), 5);
+
+        press(&mut a, KeyCode::Left);
+        a.sys.procs.map.get_mut(&5).unwrap().start = 1234; // sshd exited, its pid was reused
+        a.rebuild();
+        assert_eq!(shown(&a).len(), 5, "a new process with the same pid is not folded");
+        press(&mut a, KeyCode::Char('/'));
+        press(&mut a, KeyCode::Left);
+        assert_eq!(a.filter, "", "arrows do nothing outside the tree");
     }
 
     fn sleeper() -> std::process::Child {

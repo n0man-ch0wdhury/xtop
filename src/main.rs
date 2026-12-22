@@ -207,6 +207,8 @@ fn press_keys(app: &mut App, keys: &str) {
             "esc" => KeyCode::Esc,
             "down" => KeyCode::Down,
             "up" => KeyCode::Up,
+            "left" => KeyCode::Left,
+            "right" => KeyCode::Right,
             "pgdn" => KeyCode::PageDown,
             "home" => KeyCode::Home,
             "end" => KeyCode::End,
