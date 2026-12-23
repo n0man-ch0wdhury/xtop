@@ -1,9 +1,10 @@
-use ratatui::style::Color;
+use crate::term::Color;
 use std::sync::OnceLock;
 
 type Rgb = (u8, u8, u8);
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct Theme {
     pub name: &'static str,
     /// Painted behind everything; `None` keeps the terminal's own background.
@@ -116,11 +117,97 @@ const BUILTIN: [Theme; 5] = [
 ];
 
 /// Terminal palettes collected by theme.sh, one per line: name, background, foreground, 16 colours.
-const PALETTES: &str = include_str!("../themes/theme-sh.txt");
+const PALETTES: &[u8] = include_bytes!("../themes/theme-sh.txt");
 
-fn palettes() -> &'static [&'static str] {
-    static LINES: OnceLock<Vec<&'static str>> = OnceLock::new();
-    LINES.get_or_init(|| PALETTES.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).collect())
+/// Bytes of one packed palette after the name and its length: background, foreground and
+/// ANSI colours 1 to 6, the ones `from_palette` uses, 3 bytes each.
+const COLOURS: usize = 8 * 3;
+
+/// Field of a palette line, after the name, that packed colour `slot` comes from:
+/// colour 0 (black) is skipped, and so are the bright colours 7 to 15.
+const fn field(slot: usize) -> usize {
+    if slot < 2 { slot } else { slot + 1 }
+}
+
+/// Whether the line starting at `i` holds a palette, and where it ends.
+const fn line_at(s: &[u8], i: usize) -> (bool, usize) {
+    let mut e = i;
+    while e < s.len() && s[e] != b'\n' {
+        e += 1;
+    }
+    (e > i && s[i] != b'#', e)
+}
+
+const fn packed_len(s: &[u8]) -> usize {
+    let (mut i, mut n) = (0, 0);
+    while i < s.len() {
+        let (palette, e) = line_at(s, i);
+        if palette {
+            let mut j = i;
+            while s[j] != b' ' {
+                j += 1;
+            }
+            n += 1 + (j - i) + COLOURS;
+        }
+        i = e + 1;
+    }
+    n
+}
+
+const fn hex(c: u8) -> u8 {
+    match c {
+        b'0'..=b'9' => c - b'0',
+        b'a'..=b'f' => c - b'a' + 10,
+        b'A'..=b'F' => c - b'A' + 10,
+        _ => 0,
+    }
+}
+
+/// The palettes as bytes, worked out while compiling: per palette the length of its name,
+/// the name, then 8 colours as red, green, blue. A fifth of the size of the text.
+const fn pack<const N: usize>(s: &[u8]) -> [u8; N] {
+    let mut out = [0u8; N];
+    let (mut i, mut o) = (0, 0);
+    while i < s.len() {
+        let (palette, e) = line_at(s, i);
+        if palette {
+            let start = o;
+            o += 1;
+            let mut j = i;
+            while s[j] != b' ' {
+                out[o] = s[j];
+                (o, j) = (o + 1, j + 1);
+            }
+            out[start] = (o - start - 1) as u8;
+            let mut k = 0;
+            while k < COLOURS {
+                // fields are " rrggbb"; each pair of hex digits is one byte
+                let at = j + 1 + field(k / 3) * 7 + (k % 3) * 2;
+                out[o + k] = if at + 1 < e { hex(s[at]) << 4 | hex(s[at + 1]) } else { 0 };
+                k += 1;
+            }
+            o += COLOURS;
+        }
+        i = e + 1;
+    }
+    out
+}
+
+static PACKED: [u8; packed_len(PALETTES)] = pack(PALETTES);
+
+/// Name and colours of each palette.
+fn palettes() -> &'static [(&'static str, &'static [u8])] {
+    static INDEX: OnceLock<Vec<(&'static str, &'static [u8])>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let (mut v, mut i) = (Vec::new(), 0);
+        while i < PACKED.len() {
+            let n = PACKED[i] as usize;
+            let name = std::str::from_utf8(&PACKED[i + 1..i + 1 + n]).unwrap_or_default();
+            v.push((name, &PACKED[i + 1 + n..i + 1 + n + COLOURS]));
+            i += 1 + n + COLOURS;
+        }
+        v
+    })
 }
 
 pub fn count() -> usize {
@@ -130,12 +217,15 @@ pub fn count() -> usize {
 pub fn name(i: usize) -> &'static str {
     match BUILTIN.get(i) {
         Some(t) => t.name,
-        None => palettes()[i - BUILTIN.len()].split(' ').next().unwrap_or_default(),
+        None => palettes()[i - BUILTIN.len()].0,
     }
 }
 
 pub fn get(i: usize) -> Theme {
-    BUILTIN.get(i).copied().unwrap_or_else(|| from_palette(palettes()[i - BUILTIN.len()]))
+    BUILTIN.get(i).copied().unwrap_or_else(|| {
+        let (name, colours) = palettes()[i - BUILTIN.len()];
+        from_palette(name, colours)
+    })
 }
 
 pub fn theme_by_name(n: &str) -> Option<usize> {
@@ -148,10 +238,26 @@ pub fn search(query: &str) -> Vec<usize> {
     (0..count()).filter(|&i| q.split_whitespace().all(|w| name(i).contains(w))).collect()
 }
 
+/// `x` to the power 2.4, for `x` in 0.04 to 1: the fifth root of `x`^12 by Newton's method.
+/// Correctly rounded, and small: `powf` brings libm's tables into the binary.
+fn pow_2_4(x: f32) -> f32 {
+    #[cfg(test)]
+    if tests::USE_POWF.get() {
+        return x.powf(2.4);
+    }
+    let x = x as f64;
+    let a = x.powi(12);
+    let mut y = x * x;
+    for _ in 0..12 {
+        y = (4.0 * y + a / y.powi(4)) / 5.0;
+    }
+    y as f32
+}
+
 fn luminance((r, g, b): Rgb) -> f32 {
     let f = |v: u8| {
         let v = v as f32 / 255.0;
-        if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        if v <= 0.03928 { v / 12.92 } else { pow_2_4((v + 0.055) / 1.055) }
     };
     0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b)
 }
@@ -169,18 +275,15 @@ fn readable(col: Rgb, bg: Rgb, min: f32) -> Rgb {
     (0..=20).map(|i| lerp(col, end, i as f32 / 20.0)).find(|&c| contrast(c, bg) >= min).unwrap_or(end)
 }
 
-/// Map a 16-colour terminal palette to the roles xtop draws with.
-fn from_palette(line: &'static str) -> Theme {
-    let mut it = line.split(' ');
-    let name = it.next().unwrap_or_default();
-    let mut p = [(0, 0, 0); 18];
-    for (slot, hex) in p.iter_mut().zip(it) {
-        let v = u32::from_str_radix(hex, 16).unwrap_or(0);
-        *slot = ((v >> 16) as u8, (v >> 8) as u8, v as u8);
+/// Map a terminal palette (background, foreground, ANSI colours 1 to 6) to the roles xtop draws with.
+fn from_palette(name: &'static str, colours: &[u8]) -> Theme {
+    let mut p = [(0, 0, 0); 8];
+    for (slot, &[r, g, b]) in p.iter_mut().zip(colours.as_chunks::<3>().0) {
+        *slot = (r, g, b);
     }
     let bg = p[0];
     let fg = readable(p[1], bg, 4.5);
-    let ansi = |i: usize| readable(p[i + 2], bg, 3.0);
+    let ansi = |i: usize| readable(p[i + 1], bg, 3.0);
     let rgb = |c: Rgb| Color::Rgb(c.0, c.1, c.2);
     Theme {
         name,
@@ -248,12 +351,39 @@ mod tests {
     }
 
     #[test]
-    fn palettes_are_well_formed() {
-        assert!(palettes().len() > 400);
-        for l in palettes() {
+    fn palettes_are_well_formed_and_packed_exactly() {
+        let text = std::str::from_utf8(PALETTES).unwrap();
+        let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+        assert!(lines.len() > 400);
+        assert_eq!(lines.len(), palettes().len());
+        for (l, (name, colours)) in lines.iter().zip(palettes()) {
             let f: Vec<&str> = l.split(' ').collect();
             assert_eq!(f.len(), 19, "{l}");
             assert!(f[1..].iter().all(|h| h.len() == 6 && u32::from_str_radix(h, 16).is_ok()), "{l}");
+            assert_eq!(f[0], *name);
+            let bytes: Vec<u8> = (0..8).flat_map(|k| u32::from_str_radix(f[1 + field(k)], 16).unwrap().to_be_bytes()[1..].to_vec()).collect();
+            assert_eq!(&bytes, colours, "{l}");
+        }
+    }
+
+    thread_local! {
+        /// Makes `pow_2_4` use `powf`, on this test thread only.
+        pub static USE_POWF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn power_is_close_to_powf_and_themes_come_out_the_same() {
+        for v in 11..=255u8 {
+            let x = (v as f32 / 255.0 + 0.055) / 1.055;
+            let (a, b) = (pow_2_4(x), x.powf(2.4));
+            assert!((a - b).abs() <= b * 1e-6, "{v}: {a} {b}");
+        }
+        for i in 0..count() {
+            let ours = get(i);
+            USE_POWF.set(true);
+            let reference = get(i);
+            USE_POWF.set(false);
+            assert!(ours == reference, "{}", name(i));
         }
     }
 

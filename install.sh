@@ -8,6 +8,7 @@
 #   XTOP_BIN_DIR   where to install (default /usr/local/bin)
 #   XTOP_REF       build this branch, tag or commit from source instead
 #   XTOP_SOURCE    set to 1 to build the latest code (main) from source
+#   XTOP_TINY      set to 1 for the tiny binary: under 200 KB, up to 10% slower
 
 set -eu
 
@@ -63,14 +64,18 @@ download_binary() {
         return 1
     fi
     url="$REPO/releases/latest/download"
-    say "downloading the latest release for $arch"
-    if ! curl --proto '=https' --tlsv1.2 -fsSL "$url/xtop-$arch-linux" -o "$tmp/xtop" ||
+    file="xtop-$arch-linux" label=
+    if [ "${XTOP_TINY:-}" = 1 ]; then
+        file="$file-tiny" label=" (tiny)"
+    fi
+    say "downloading the latest release for $arch$label"
+    if ! curl --proto '=https' --tlsv1.2 -fsSL "$url/$file" -o "$tmp/xtop" ||
         ! curl --proto '=https' --tlsv1.2 -fsSL "$url/SHA256SUMS" -o "$tmp/SHA256SUMS"; then
         say "no release to download"
         return 1
     fi
     # a wrong checksum means a damaged or altered download: stop rather than build around it
-    want=$(sed -n "s/^\([0-9a-f]\{64\}\)  xtop-$arch-linux\$/\1/p" "$tmp/SHA256SUMS")
+    want=$(sed -n "s/^\([0-9a-f]\{64\}\)  $file\$/\1/p" "$tmp/SHA256SUMS")
     got=$(sha256sum "$tmp/xtop" | cut -d ' ' -f 1)
     [ -n "$want" ] && [ "$want" = "$got" ] || die "the downloaded binary does not match its checksum"
     chmod 755 "$tmp/xtop"

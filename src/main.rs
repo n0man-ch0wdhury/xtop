@@ -1,15 +1,13 @@
 mod app;
 mod collect;
 mod config;
+mod term;
 mod theme;
 mod ui;
 
 use app::App;
-use ratatui::Terminal;
-use ratatui::backend::{CrosstermBackend, TestBackend};
-use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::crossterm::execute;
-use ratatui::style::{Color, Modifier};
+use std::fmt::Write as _;
+use term::{Buffer, Color, Event, KeyCode, KeyEvent, KeyModifiers, Rect, Terminal};
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
@@ -130,7 +128,14 @@ fn parse_args() -> Opts {
     o
 }
 
-fn main() -> io::Result<()> {
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("xtop: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> io::Result<()> {
     let o = parse_args();
     let mut app = App::new(Duration::from_millis(o.delay), o.theme, o.mouse);
     app.tree = o.tree;
@@ -150,45 +155,34 @@ fn main() -> io::Result<()> {
 }
 
 fn run_tui(app: &mut App) -> io::Result<()> {
-    // ratatui::init panics without a terminal (xtop | less, cron, ssh without -t)
+    // raw mode needs a terminal (not xtop | less, cron, ssh without -t)
     let tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 };
     if !tty {
         eprintln!("xtop: needs a terminal; for text output use --snapshot <WxH>");
         std::process::exit(1);
     }
-    let mut terminal = ratatui::try_init()?;
-    if app.mouse {
-        execute!(io::stdout(), EnableMouseCapture)?;
-    }
-    let res = event_loop(&mut terminal, app);
-    if app.mouse {
-        let _ = execute!(io::stdout(), DisableMouseCapture);
-    }
-    ratatui::restore();
-    res
+    let mut terminal = Terminal::open(app.mouse)?;
+    event_loop(&mut terminal, app)
 }
 
-fn event_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> io::Result<()> {
+fn event_loop(terminal: &mut Terminal, app: &mut App) -> io::Result<()> {
     let mut dirty = true;
     let mut next = Instant::now() + app.interval;
     while !app.quit {
         if dirty {
-            terminal.draw(|f| ui::draw(f, app))?;
+            let mut buf = terminal.frame();
+            ui::draw(&mut buf, app);
+            terminal.draw(buf)?;
             dirty = false;
         }
         let wait = next.saturating_duration_since(Instant::now());
-        if event::poll(wait)? {
-            loop {
-                match event::read()? {
-                    Event::Key(k) if k.kind == KeyEventKind::Press => app.on_key(k),
-                    Event::Mouse(m) => app.on_mouse(m),
-                    _ => {}
-                }
-                dirty = true;
-                if !event::poll(Duration::ZERO)? {
-                    break;
-                }
+        for e in terminal.poll(wait)? {
+            match e {
+                Event::Key(k) => app.on_key(k),
+                Event::Mouse(m) => app.on_mouse(m),
+                Event::Resize => {}
             }
+            dirty = true;
         }
         if Instant::now() >= next {
             app.refresh();
@@ -242,29 +236,31 @@ fn snapshot(app: &mut App, w: u16, h: u16, keys: &str) -> io::Result<()> {
         c.core_ids = (0..n as u32).collect();
         c.freq_mhz = vec![3200; n];
     }
-    let mut term = Terminal::new(TestBackend::new(w, h)).expect("test backend");
-    term.draw(|f| ui::draw(f, app)).expect("draw");
-    let buf = term.backend().buffer();
+    let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
+    ui::draw(&mut buf, app);
     let mut out = String::new();
     for y in 0..h {
-        let mut last = (Color::Reset, Color::Reset, Modifier::empty());
+        let mut last = (Color::Reset, Color::Reset, false);
         for x in 0..w {
-            let c = &buf[(x, y)];
-            let cur = (c.fg, c.bg, c.modifier);
+            let c = buf[(x, y)];
+            if c.ch == '\0' {
+                continue;
+            }
+            let cur = (c.fg, c.bg, c.bold);
             if cur != last {
                 out.push_str("\x1b[0m");
-                if cur.2.contains(Modifier::BOLD) {
+                if cur.2 {
                     out.push_str("\x1b[1m");
                 }
                 if let Color::Rgb(r, g, b) = cur.0 {
-                    out.push_str(&format!("\x1b[38;2;{r};{g};{b}m"));
+                    let _ = write!(out, "\x1b[38;2;{r};{g};{b}m");
                 }
                 if let Color::Rgb(r, g, b) = cur.1 {
-                    out.push_str(&format!("\x1b[48;2;{r};{g};{b}m"));
+                    let _ = write!(out, "\x1b[48;2;{r};{g};{b}m");
                 }
                 last = cur;
             }
-            out.push_str(c.symbol());
+            out.push(c.ch);
         }
         out.push_str("\x1b[0m\n");
     }
@@ -274,7 +270,6 @@ fn snapshot(app: &mut App, w: u16, h: u16, keys: &str) -> io::Result<()> {
 /// Headless timing of the three stages of one frame: collect, sort/filter, render.
 fn bench(app: &mut App, n: u32, keys: &str) -> io::Result<()> {
     press_keys(app, keys);
-    let mut term = Terminal::new(TestBackend::new(200, 60)).expect("test backend");
     let (mut t_collect, mut t_rows, mut t_draw) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     for _ in 0..n {
         let t = Instant::now();
@@ -284,16 +279,18 @@ fn bench(app: &mut App, n: u32, keys: &str) -> io::Result<()> {
         app.rebuild();
         t_rows += t.elapsed();
         let t = Instant::now();
-        term.draw(|f| ui::draw(f, app)).expect("draw");
+        let mut buf = Buffer::empty(Rect::new(0, 0, 200, 60));
+        ui::draw(&mut buf, app);
+        std::hint::black_box(&buf);
         t_draw += t.elapsed();
         std::thread::sleep(Duration::from_millis(2));
     }
     let us = |d: Duration| d.as_secs_f64() * 1e6 / n as f64;
     println!("processes: {}", app.sys.procs.map.len());
-    println!("collect /proc: {:>8.0} us", us(t_collect));
-    println!("sort + filter: {:>8.0} us", us(t_rows));
-    println!("render frame:  {:>8.0} us", us(t_draw));
-    println!("total / frame: {:>8.0} us", us(t_collect + t_rows + t_draw));
+    println!("collect /proc: {:>8} us", ui::fx(us(t_collect), 0));
+    println!("sort + filter: {:>8} us", ui::fx(us(t_rows), 0));
+    println!("render frame:  {:>8} us", ui::fx(us(t_draw), 0));
+    println!("total / frame: {:>8} us", ui::fx(us(t_collect + t_rows + t_draw), 0));
     Ok(())
 }
 

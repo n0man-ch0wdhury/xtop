@@ -1,8 +1,7 @@
 use crate::collect::{FastMap, FastSet, Proc, ProcStat, System};
 use crate::config;
 use crate::theme::{self, Theme};
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::layout::Rect;
+use crate::term::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind, Rect};
 use std::cmp::Ordering;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -455,11 +454,11 @@ impl App {
             }
             KeyCode::Char('+') | KeyCode::Char('=') => {
                 self.interval = (self.interval + Duration::from_millis(250)).min(Duration::from_secs(10));
-                self.flash(format!("refresh {} ms", self.interval.as_millis()));
+                self.flash(format!("refresh {} ms", self.interval.as_millis() as u64));
             }
             KeyCode::Char('-') => {
                 self.interval = self.interval.saturating_sub(Duration::from_millis(250)).max(Duration::from_millis(250));
-                self.flash(format!("refresh {} ms", self.interval.as_millis()));
+                self.flash(format!("refresh {} ms", self.interval.as_millis() as u64));
             }
             KeyCode::Enter => self.open_detail(),
             KeyCode::Char('?') | KeyCode::Char('h') | KeyCode::F(1) => self.mode = Mode::Help,
