@@ -6,7 +6,6 @@ description = "A fast, modern terminal system monitor: the best of top, htop, pt
 license = "MIT"
 
 [dependencies]
-ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
 libc = "0.2"
 
 [profile.release]
@@ -18,3 +17,8 @@ strip = true
 debug = false
 overflow-checks = false
 incremental = false
+
+# The smallest build, under 200 KB: see build-tiny.sh, which also rebuilds std for size.
+[profile.tiny]
+inherits = "release"
+opt-level = "z"

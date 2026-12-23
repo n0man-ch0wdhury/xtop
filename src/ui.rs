@@ -1,15 +1,37 @@
 use crate::app::{App, Mode, Row, SIGNALS, SortKey};
 use crate::collect::{Proc, clk_tck};
 use crate::theme::{self, Theme};
-use ratatui::Frame;
-use ratatui::buffer::Buffer;
-use ratatui::layout::{Alignment, Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap};
+use crate::term::{Buffer, Color, Line, Rect, Span, Style, char_width, str_width};
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 
 // ------------------------------------------------------------------ helpers
+
+/// A number with a fixed count of decimals, written with integer arithmetic. Unlike `{:.1}`
+/// it does not pull the float formatting tables into the binary. Pads like a string, so
+/// `{:>4}` works.
+pub struct Fx(f64, u8);
+
+pub fn fx(v: impl Into<f64>, decimals: u8) -> Fx {
+    Fx(v.into(), decimals.min(3))
+}
+
+impl std::fmt::Display for Fx {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let scale = 10u64.pow(self.1 as u32);
+        let v = if self.0.is_finite() { self.0 * scale as f64 } else { 0.0 };
+        let n = v.abs().round().min(1e18) as u64;
+        let mut s = String::new();
+        if v < 0.0 && n > 0 {
+            s.push('-');
+        }
+        let _ = write!(s, "{}", n / scale);
+        if self.1 > 0 {
+            let _ = write!(s, ".{:0w$}", n % scale, w = self.1 as usize);
+        }
+        f.pad(&s)
+    }
+}
 
 pub fn fmt_bytes(b: u64) -> String {
     const U: [&str; 6] = ["B", "K", "M", "G", "T", "P"];
@@ -22,9 +44,9 @@ pub fn fmt_bytes(b: u64) -> String {
     if i == 0 {
         format!("{b}B")
     } else if v < 10.0 {
-        format!("{v:.1}{}", U[i])
+        format!("{}{}", fx(v, 1), U[i])
     } else {
-        format!("{v:.0}{}", U[i])
+        format!("{}{}", fx(v, 0), U[i])
     }
 }
 
@@ -62,40 +84,57 @@ fn put(buf: &mut Buffer, x: u16, y: u16, max_w: u16, s: &str, style: Style) {
 }
 
 fn put_right(buf: &mut Buffer, right: u16, y: u16, s: &str, style: Style) {
-    let w = s.chars().count() as u16;
+    let w = str_width(s) as u16;
     put(buf, right.saturating_sub(w), y, w, s, style);
 }
 
-fn panel<'a>(th: &Theme, title: &'a str, extra: Option<String>, right: Vec<Span<'a>>) -> Block<'a> {
+/// A rounded panel: its title and border colour, and what goes on the right of the title.
+struct Panel<'a> {
+    border: Style,
+    left: Line<'a>,
+    right: Option<Line<'a>>,
+}
+
+impl Panel<'_> {
+    /// Draw the box, and return the inside.
+    fn draw(&self, buf: &mut Buffer, a: Rect) -> Rect {
+        buf.frame(a, self.border, &self.left, self.right.as_ref())
+    }
+}
+
+fn panel<'a>(th: &Theme, title: &'a str, extra: Option<String>, right: Vec<Span<'a>>) -> Panel<'a> {
     let mut left = vec![
         Span::styled(" ", Style::new()),
-        Span::styled(title, Style::new().fg(th.title).add_modifier(Modifier::BOLD)),
+        Span::styled(title, Style::new().fg(th.title).bold()),
     ];
     if let Some(e) = extra {
         left.push(Span::styled(format!("  {e}"), Style::new().fg(th.dim)));
     }
     left.push(Span::raw(" "));
-    let mut b = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(th.border))
-        .title_top(Line::from(left));
-    if !right.is_empty() {
+    let right = (!right.is_empty()).then(|| {
         let mut r = vec![Span::raw(" ")];
         r.extend(right);
         r.push(Span::raw(" "));
-        b = b.title_top(Line::from(r).right_aligned());
-    }
-    b
+        Line::from(r)
+    });
+    Panel { border: Style::new().fg(th.border), left: Line::from(left), right }
 }
 
 fn trunc(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        s.to_string()
-    } else {
-        let mut t: String = s.chars().take(n.saturating_sub(1)).collect();
-        t.push('…');
-        t
+    if str_width(s) <= n {
+        return s.to_string();
     }
+    let mut t = String::new();
+    let mut w = 0;
+    for c in s.chars() {
+        w += char_width(c);
+        if w + 1 > n {
+            break;
+        }
+        t.push(c);
+    }
+    t.push('…');
+    t
 }
 
 // ------------------------------------------------------------------ graphics
@@ -169,7 +208,7 @@ fn meter_line(
     th: &Theme,
     color: &dyn Fn(f32) -> Color,
 ) {
-    let vlen = value.chars().count() as u16;
+    let vlen = str_width(value) as u16;
     put(buf, r.x, y, label_w, label, Style::new().fg(th.dim));
     let bar_x = r.x + label_w + 1;
     let bar_w = r.width.saturating_sub(label_w + 2 + vlen).max(3);
@@ -181,22 +220,23 @@ fn meter_line(
 fn stall(pct: Option<f32>, th: &Theme) -> Option<Span<'static>> {
     let pct = pct?;
     let color = if pct < 1.0 { th.dim } else { th.ramp(pct / 40.0) };
-    Some(Span::styled(format!("  stall {pct:.0}%"), Style::new().fg(color)))
+    Some(Span::styled(format!("  stall {}%", fx(pct, 0)), Style::new().fg(color)))
 }
 
 // -------------------------------------------------------------------- layout
 
-fn paint_bg(f: &mut Frame, a: Rect, th: &Theme) {
+fn paint_bg(f: &mut Buffer, a: Rect, th: &Theme) {
     if let Some(bg) = th.bg {
-        f.buffer_mut().set_style(a, Style::new().bg(bg));
+        f.set_style(a, Style::new().bg(bg));
     }
 }
 
-pub fn draw(f: &mut Frame, app: &mut App) {
+pub fn draw(f: &mut Buffer, app: &mut App) {
     let th = app.theme();
-    let area = f.area();
+    let area = f.area;
     paint_bg(f, area, &th);
-    let [hdr, body, foot] = Layout::vertical([Constraint::Length(1), Constraint::Min(0), Constraint::Length(1)]).areas(area);
+    let (hdr, rest) = area.split_y(1);
+    let (body, foot) = rest.split_y(rest.height.saturating_sub(1));
 
     let hb = body.height;
     let ncpu = app.sys.cpu.ncpu as u16;
@@ -206,10 +246,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     while hb.saturating_sub(top_h + mid_h) < 9 && (top_h > 0 || mid_h > 0) {
         if mid_h > 0 { mid_h = 0 } else { top_h = 0 }
     }
-    let [top, mid, procs] = Layout::vertical([Constraint::Length(top_h), Constraint::Length(mid_h), Constraint::Min(5)]).areas(body);
+    let (top, rest) = body.split_y(top_h);
+    let (mid, procs) = rest.split_y(mid_h);
 
     // the process list geometry must be known before drawing (selection scroll, mouse hit-testing)
-    let list_inner = Block::bordered().inner(procs);
+    let list_inner = procs.inner();
     let list_area = Rect::new(list_inner.x, list_inner.y + 1, list_inner.width, list_inner.height.saturating_sub(1));
     app.list_area = list_area;
     app.fit_scroll(list_area.height as usize);
@@ -218,7 +259,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_header(f, hdr, app, &th);
     if top.height > 0 {
         if top.width >= 90 {
-            let [c, m] = Layout::horizontal([Constraint::Percentage(62), Constraint::Min(0)]).areas(top);
+            let (c, m) = top.split_x(62);
             draw_cpu(f, c, app, &th);
             draw_mem(f, m, app, &th);
         } else {
@@ -227,12 +268,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     if mid.height > 0 {
         if mid.width >= 130 {
-            let [d, n, s] = Layout::horizontal([Constraint::Percentage(36), Constraint::Percentage(34), Constraint::Percentage(30)]).areas(mid);
+            let (d, rest) = mid.split_x(36);
+            let (n, s) = rest.split_w(mid.pct(70) - d.width);
             draw_disks(f, d, app, &th);
             draw_net(f, n, app, &th);
             draw_hw(f, s, app, &th);
         } else if mid.width >= 90 {
-            let [d, n] = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(mid);
+            let (d, n) = mid.split_x(50);
             draw_disks(f, d, app, &th);
             draw_net(f, n, app, &th);
         } else {
@@ -253,12 +295,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
 // -------------------------------------------------------------------- header
 
-fn draw_header(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
+fn draw_header(f: &mut Buffer, a: Rect, app: &App, th: &Theme) {
     let s = &app.sys;
-    let badge = Style::new().fg(th.badge_fg).bg(th.accent).add_modifier(Modifier::BOLD);
+    let badge = Style::new().fg(th.badge_fg).bg(th.accent).bold();
     let left = Line::from(vec![
         Span::styled(" ◆ xtop ", badge),
-        Span::styled(format!("  {}", s.host), Style::new().fg(th.fg).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("  {}", s.host), Style::new().fg(th.fg).bold()),
         Span::styled(format!("  linux {}", s.kernel), Style::new().fg(th.dim)),
     ]);
     let d = Style::new().fg(th.dim);
@@ -268,7 +310,7 @@ fn draw_header(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
         vec![Span::styled("up ", d), Span::styled(fmt_uptime(s.cpu.uptime), Style::new().fg(th.fg)), Span::raw("   ")],
         vec![
             Span::styled("load ", d),
-            Span::styled(format!("{:.2} {:.2} {:.2}", s.cpu.load[0], s.cpu.load[1], s.cpu.load[2]), Style::new().fg(th.ramp(lf))),
+            Span::styled(format!("{} {} {}", fx(s.cpu.load[0], 2), fx(s.cpu.load[1], 2), fx(s.cpu.load[2], 2)), Style::new().fg(th.ramp(lf))),
             Span::raw("   "),
         ],
         vec![
@@ -288,32 +330,30 @@ fn draw_header(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
         ]);
     }
     if let Some(t) = s.hw.cpu_temp() {
-        groups.push(vec![Span::styled(format!("{t:.0}°C"), Style::new().fg(th.ramp((t - 35.0) / 55.0))), Span::raw(" ")]);
+        groups.push(vec![Span::styled(format!("{}°C", fx(t, 0)), Style::new().fg(th.ramp((t - 35.0) / 55.0))), Span::raw(" ")]);
     }
-    let width = |g: &[Vec<Span>]| g.iter().flatten().map(|sp| sp.content.chars().count()).sum::<usize>();
-    let min_left = 14 + s.host.chars().count();
+    let width = |g: &[Vec<Span>]| g.iter().flatten().map(|sp| str_width(&sp.content)).sum::<usize>();
+    let min_left = 14 + str_width(&s.host);
     while !groups.is_empty() && width(&groups) + min_left > a.width as usize {
         groups.pop();
     }
     let rw = width(&groups) as u16;
-    let [l, r] = Layout::horizontal([Constraint::Min(0), Constraint::Length(rw)]).areas(a);
-    f.render_widget(Paragraph::new(left), l);
-    f.render_widget(Paragraph::new(Line::from(groups.into_iter().flatten().collect::<Vec<_>>())).alignment(Alignment::Right), r);
+    let l = Rect { width: a.width.saturating_sub(rw), ..a };
+    f.text(l, &[left], false);
+    f.text(a, &[Line::from(groups.into_iter().flatten().collect::<Vec<_>>())], true);
 }
 
 // ----------------------------------------------------------------------- CPU
 
-fn draw_cpu(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
+fn draw_cpu(f: &mut Buffer, a: Rect, app: &App, th: &Theme) {
     let c = &app.sys.cpu;
-    let mut right = vec![Span::styled(format!("{:.0}%", c.total), Style::new().fg(th.ramp(c.total / 100.0)).add_modifier(Modifier::BOLD))];
+    let mut right = vec![Span::styled(format!("{}%", fx(c.total, 0)), Style::new().fg(th.ramp(c.total / 100.0)).bold())];
     if let Some(mhz) = c.avg_freq_mhz() {
-        right.push(Span::styled(format!("  {:.2} GHz", mhz as f32 / 1000.0), Style::new().fg(th.dim)));
+        right.push(Span::styled(format!("  {} GHz", fx(mhz as f32 / 1000.0, 2)), Style::new().fg(th.dim)));
     }
     right.extend(stall(app.sys.pressure.cpu, th));
-    let right_w: usize = right.iter().map(|s| s.content.chars().count()).sum();
-    let block = panel(th, "CPU", Some(trunc(&c.model, (a.width as usize).saturating_sub(right_w + 12))), right);
-    let inner = block.inner(a);
-    f.render_widget(block, a);
+    let right_w: usize = right.iter().map(|s| str_width(&s.content)).sum();
+    let inner = panel(th, "CPU", Some(trunc(&c.model, (a.width as usize).saturating_sub(right_w + 12))), right).draw(f, a);
     if inner.width < 10 || inner.height < 2 {
         return;
     }
@@ -327,18 +367,18 @@ fn draw_cpu(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
     let cols = if compact { 0 } else { need_cols };
     let bars_w = if compact { inner.width * 40 / 100 } else { cols * COL_W };
     let graph_w = inner.width.saturating_sub(bars_w + if bars_w > 0 { 1 } else { 0 });
-    let buf = f.buffer_mut();
+    let buf = &mut *f;
 
     let g = Rect::new(inner.x, inner.y, graph_w, inner.height - 1);
     let ramp = |t: f32| th.ramp(t);
     braille_graph(buf, g, &c.hist.v, 100.0, false, &ramp);
     let stat = Line::from(vec![
         Span::styled("user ", Style::new().fg(th.dim)),
-        Span::styled(format!("{:>4.1}%", c.user), Style::new().fg(th.fg)),
+        Span::styled(format!("{:>4}%", fx(c.user, 1)), Style::new().fg(th.fg)),
         Span::styled("  sys ", Style::new().fg(th.dim)),
-        Span::styled(format!("{:>4.1}%", c.system), Style::new().fg(th.fg)),
+        Span::styled(format!("{:>4}%", fx(c.system, 1)), Style::new().fg(th.fg)),
         Span::styled("  iowait ", Style::new().fg(th.dim)),
-        Span::styled(format!("{:>4.1}%", c.iowait), Style::new().fg(th.fg)),
+        Span::styled(format!("{:>4}%", fx(c.iowait, 1)), Style::new().fg(th.fg)),
         Span::styled(format!("  {} threads", c.ncpu), Style::new().fg(th.dim)),
     ]);
     buf.set_line(inner.x, inner.y + inner.height - 1, &stat, graph_w);
@@ -368,25 +408,23 @@ fn draw_cpu(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
             let n = c.core_ids.get(i).map_or(i, |&n| n as usize);
             put(buf, x, y, 2, &format!("{n:>2}"), Style::new().fg(th.dim));
             hbar(buf, x + 3, y, 8, u / 100.0, th, &ramp);
-            put(buf, x + 12, y, 4, &format!("{u:>3.0}%"), Style::new().fg(th.ramp(u / 100.0)));
+            put(buf, x + 12, y, 4, &format!("{:>3}%", fx(u, 0)), Style::new().fg(th.ramp(u / 100.0)));
         }
     }
 }
 
 // -------------------------------------------------------------------- memory
 
-fn draw_mem(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
+fn draw_mem(f: &mut Buffer, a: Rect, app: &App, th: &Theme) {
     let m = &app.sys.mem;
     let pct = m.used() as f32 * 100.0 / m.total.max(1) as f32;
-    let mut right = vec![Span::styled(format!("{pct:.0}% of {}", fmt_bytes(m.total)), Style::new().fg(th.dim))];
+    let mut right = vec![Span::styled(format!("{}% of {}", fx(pct, 0), fmt_bytes(m.total)), Style::new().fg(th.dim))];
     right.extend(stall(app.sys.pressure.mem, th));
-    let block = panel(th, "Memory", None, right);
-    let inner = block.inner(a);
-    f.render_widget(block, a);
+    let inner = panel(th, "Memory", None, right).draw(f, a);
     if inner.height == 0 || inner.width < 12 {
         return;
     }
-    let buf = f.buffer_mut();
+    let buf = &mut *f;
     let t = m.total.max(1) as f32;
     let mem_c = th.rgb(th.mem);
     let cache_c = th.rgb(th.cache);
@@ -414,7 +452,7 @@ fn draw_mem(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
 
 // --------------------------------------------------------------------- disks
 
-fn draw_disks(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
+fn draw_disks(f: &mut Buffer, a: Rect, app: &App, th: &Theme) {
     let d = &app.sys.disk;
     let mut right = vec![
         Span::styled("R ", Style::new().fg(th.dim)),
@@ -423,13 +461,11 @@ fn draw_disks(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
         Span::styled(fmt_rate(d.w_rate), Style::new().fg(th.rgb(th.tx))),
     ];
     right.extend(stall(app.sys.pressure.io, th));
-    let block = panel(th, "Disks", None, right);
-    let inner = block.inner(a);
-    f.render_widget(block, a);
+    let inner = panel(th, "Disks", None, right).draw(f, a);
     if inner.height == 0 || inner.width < 16 {
         return;
     }
-    let buf = f.buffer_mut();
+    let buf = &mut *f;
     let io_h = if inner.height >= 5 { 2 } else { 0 };
     let list_h = (inner.height - io_h) as usize;
     let ramp = |t: f32| th.ramp(t);
@@ -457,7 +493,7 @@ fn draw_disks(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
 
 // ------------------------------------------------------------------- network
 
-fn draw_net(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
+fn draw_net(f: &mut Buffer, a: Rect, app: &App, th: &Theme) {
     let n = &app.sys.net;
     let main = n.ifaces.iter().max_by_key(|i| i.rx + i.tx).map(|i| i.name.as_str()).unwrap_or("-");
     let right = vec![
@@ -466,13 +502,11 @@ fn draw_net(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
         Span::styled("▲", Style::new().fg(th.dim)),
         Span::styled(format!(" {}", fmt_bytes(n.tx_total)), Style::new().fg(th.rgb(th.tx))),
     ];
-    let block = panel(th, "Network", Some(main.to_string()), right);
-    let inner = block.inner(a);
-    f.render_widget(block, a);
+    let inner = panel(th, "Network", Some(main.to_string()), right).draw(f, a);
     if inner.height < 2 || inner.width < 12 {
         return;
     }
-    let buf = f.buffer_mut();
+    let buf = &mut *f;
     let max = n.rx_hist.max().max(n.tx_hist.max()).max(16.0 * 1024.0);
     let top_h = inner.height.div_ceil(2);
     let rx_a = Rect::new(inner.x, inner.y, inner.width, top_h);
@@ -483,23 +517,21 @@ fn draw_net(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
     braille_graph(buf, tx_a, &n.tx_hist.v, max, true, &tx);
     let l1 = format!("▼ {}", fmt_rate(n.rx_rate));
     let l2 = format!("▲ {}", fmt_rate(n.tx_rate));
-    put(buf, inner.x, rx_a.y, inner.width, &l1, Style::new().fg(th.rgb(th.rx)).add_modifier(Modifier::BOLD));
-    put(buf, inner.x, tx_a.y + tx_a.height - 1, inner.width, &l2, Style::new().fg(th.rgb(th.tx)).add_modifier(Modifier::BOLD));
+    put(buf, inner.x, rx_a.y, inner.width, &l1, Style::new().fg(th.rgb(th.rx)).bold());
+    put(buf, inner.x, tx_a.y + tx_a.height - 1, inner.width, &l2, Style::new().fg(th.rgb(th.tx)).bold());
     put_right(buf, inner.x + inner.width, rx_a.y, &format!("peak {}", fmt_rate(max as f64)), Style::new().fg(th.dim));
 }
 
 // ------------------------------------------------- sensors, GPU and battery
 
-fn draw_hw(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
+fn draw_hw(f: &mut Buffer, a: Rect, app: &App, th: &Theme) {
     let hw = &app.sys.hw;
     let gpu_name = (hw.gpus.len() == 1).then(|| trunc(&hw.gpus[0].name, (a.width as usize).saturating_sub(14)));
-    let block = panel(th, "Sensors", gpu_name, vec![]);
-    let inner = block.inner(a);
-    f.render_widget(block, a);
+    let inner = panel(th, "Sensors", gpu_name, vec![]).draw(f, a);
     if inner.height == 0 || inner.width < 16 {
         return;
     }
-    let buf = f.buffer_mut();
+    let buf = &mut *f;
     let mut y = inner.y;
     let end = inner.y + inner.height;
     for (i, g) in hw.gpus.iter().enumerate() {
@@ -507,10 +539,10 @@ fn draw_hw(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
             break;
         }
         let val = format!(
-            "{:.0}%  {}{}",
-            g.util,
-            g.temp.map(|t| format!("{t:.0}°C")).unwrap_or_default(),
-            g.power.map(|w| format!("  {w:.0}W")).unwrap_or_default()
+            "{}%  {}{}",
+            fx(g.util, 0),
+            g.temp.map(|t| format!("{}°C", fx(t, 0))).unwrap_or_default(),
+            g.power.map(|w| format!("  {}W", fx(w, 0))).unwrap_or_default()
         );
         let c = th.ramp(g.util / 100.0);
         let flat = move |_t: f32| c;
@@ -532,7 +564,7 @@ fn draw_hw(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
         let frac = ((s.temp - 30.0) / 70.0).clamp(0.0, 1.0);
         let c = th.ramp(frac);
         let flat = move |_t: f32| c;
-        meter_line(buf, inner, y, &trunc(&s.label, 12), 12, frac, &format!("{:.0}°C", s.temp), th, &flat);
+        meter_line(buf, inner, y, &trunc(&s.label, 12), 12, frac, &format!("{}°C", fx(s.temp, 0)), th, &flat);
         y += 1;
     }
     if hw.battery.present && y < end {
@@ -606,8 +638,8 @@ fn draw_procs_header(buf: &mut Buffer, inner: Rect, app: &mut App, cols: &[Col],
     let (cmd_x, cmd_w) = command_column(inner, cols);
     app.header_cols.clear();
     let hdr_y = inner.y;
-    let hl = Style::new().fg(th.dim).add_modifier(Modifier::BOLD);
-    let hs = Style::new().fg(th.badge_fg).bg(th.accent).add_modifier(Modifier::BOLD);
+    let hl = Style::new().fg(th.dim).bold();
+    let hs = Style::new().fg(th.badge_fg).bg(th.accent).bold();
     let mut x = inner.x + 1;
     for c in cols {
         let active = c.key == Some(app.sort);
@@ -616,7 +648,7 @@ fn draw_procs_header(buf: &mut Buffer, inner: Rect, app: &mut App, cols: &[Col],
             t.push_str(arrow);
         }
         let st = if active { hs } else { hl };
-        let tx = if c.right { x + c.w.saturating_sub(t.chars().count() as u16) } else { x };
+        let tx = if c.right { x + c.w.saturating_sub(str_width(&t) as u16) } else { x };
         if active {
             buf.set_style(Rect::new(x, hdr_y, c.w, 1), st);
         }
@@ -659,8 +691,8 @@ fn cell(c: &Col, p: &Proc, app: &App, th: &Theme) -> (String, Color) {
                 _ => th.dim,
             },
         ),
-        "CPU%" => (format!("{:.1}", p.cpu), if p.cpu < 0.05 { th.dim } else { th.ramp(p.cpu / 100.0) }),
-        "MEM%" => (format!("{:.1}", p.mem), if p.mem < 0.05 { th.dim } else { th.ramp(p.mem / 25.0) }),
+        "CPU%" => (fx(p.cpu, 1).to_string(), if p.cpu < 0.05 { th.dim } else { th.ramp(p.cpu / 100.0) }),
+        "MEM%" => (fx(p.mem, 1).to_string(), if p.mem < 0.05 { th.dim } else { th.ramp(p.mem / 25.0) }),
         "READ" => rate_cell(rates.map(|r| r.0), th.rgb(th.rx), th),
         "WRITE" => rate_cell(rates.map(|r| r.1), th.rgb(th.tx), th),
         _ => (fmt_cpu_time(p.ticks, clk_tck()), th.dim),
@@ -685,7 +717,7 @@ fn draw_command(buf: &mut Buffer, (cmd_x, cmd_w): (u16, u16), y: u16, row: &Row,
             prefix.push_str(if row.mask & (1 << (d - 1)) != 0 { "   " } else { "│  " });
         }
         prefix.push_str(if row.last { "└─ " } else { "├─ " });
-        let w = prefix.chars().count() as u16;
+        let w = str_width(&prefix) as u16;
         put(buf, cx, y, cmd_w, &prefix, bg(Style::new().fg(th.faint)));
         cx += w;
     }
@@ -698,11 +730,11 @@ fn draw_command(buf: &mut Buffer, (cmd_x, cmd_w): (u16, u16), y: u16, row: &Row,
         }
     };
     if row.hidden > 0 {
-        put(buf, cx, y, (cmd_x + cmd_w).saturating_sub(cx), "▸ ", bg(Style::new().fg(th.accent).add_modifier(Modifier::BOLD)));
+        put(buf, cx, y, (cmd_x + cmd_w).saturating_sub(cx), "▸ ", bg(Style::new().fg(th.accent).bold()));
         cx += 2;
     }
     let remaining = (cmd_x + cmd_w).saturating_sub(cx);
-    let (mut lx, _) = buf.set_stringn(cx, y, &exe, remaining as usize, bg(Style::new().fg(th.fg).add_modifier(Modifier::BOLD)));
+    let (mut lx, _) = buf.set_stringn(cx, y, &exe, remaining as usize, bg(Style::new().fg(th.fg).bold()));
     if row.hidden > 0 && lx + 2 < cmd_x + cmd_w {
         let count = format!(" +{}", row.hidden);
         (lx, _) = buf.set_stringn(lx, y, &count, (cmd_x + cmd_w - lx) as usize, bg(Style::new().fg(th.accent)));
@@ -712,18 +744,16 @@ fn draw_command(buf: &mut Buffer, (cmd_x, cmd_w): (u16, u16), y: u16, row: &Row,
     }
 }
 
-fn draw_procs(f: &mut Frame, a: Rect, app: &mut App, th: &Theme) {
+fn draw_procs(f: &mut Buffer, a: Rect, app: &mut App, th: &Theme) {
     let arrow = if app.desc { "▼" } else { "▲" };
-    let block = panel(th, "Processes", None, procs_status(app, arrow, th));
-    let inner = block.inner(a);
-    f.render_widget(block, a);
+    let inner = panel(th, "Processes", None, procs_status(app, arrow, th)).draw(f, a);
     if inner.height < 2 {
         return;
     }
 
     let cols = columns(inner.width, app.sys.procs.io_on());
     let command = command_column(inner, &cols);
-    let buf = f.buffer_mut();
+    let buf = &mut *f;
     draw_procs_header(buf, inner, app, &cols, arrow, th);
 
     let list = app.list_area;
@@ -743,7 +773,7 @@ fn draw_procs(f: &mut Frame, a: Rect, app: &mut App, th: &Theme) {
             if selected {
                 st = st.bg(th.sel_bg);
             }
-            let tx = if c.right { x + c.w.saturating_sub(text.chars().count() as u16) } else { x };
+            let tx = if c.right { x + c.w.saturating_sub(str_width(&text) as u16) } else { x };
             put(buf, tx, y, c.w, &text, st);
             x += c.w + 1;
         }
@@ -752,28 +782,21 @@ fn draw_procs(f: &mut Frame, a: Rect, app: &mut App, th: &Theme) {
 
     // scrollbar
     if app.rows.len() > list.height as usize {
-        let mut st = ScrollbarState::new(app.rows.len() - list.height as usize).position(app.scroll);
-        let sb = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .begin_symbol(None)
-            .end_symbol(None)
-            .track_symbol(None)
-            .thumb_symbol("┃")
-            .thumb_style(Style::new().fg(th.border));
-        f.render_stateful_widget(sb, Rect::new(a.x, list.y, a.width, list.height), &mut st);
+        buf.scrollbar(a.right() - 1, list.y, list.height, app.rows.len(), app.scroll, Style::new().fg(th.border));
     }
 }
 
 // -------------------------------------------------------------------- footer
 
-fn draw_footer(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
+fn draw_footer(f: &mut Buffer, a: Rect, app: &App, th: &Theme) {
     if matches!(app.mode, Mode::Filter) {
         let line = Line::from(vec![
-            Span::styled(" / ", Style::new().fg(th.badge_fg).bg(th.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(" / ", Style::new().fg(th.badge_fg).bg(th.accent).bold()),
             Span::styled(format!(" {}", app.filter), Style::new().fg(th.fg)),
             Span::styled("▏", Style::new().fg(th.accent)),
             Span::styled("   Enter keep · Esc clear", Style::new().fg(th.dim)),
         ]);
-        f.render_widget(Paragraph::new(line), a);
+        f.text(a, &[line], false);
         return;
     }
     let hints: [(&str, &str); 14] = [
@@ -794,23 +817,23 @@ fn draw_footer(f: &mut Frame, a: Rect, app: &App, th: &Theme) {
     ];
     let tail = match &app.msg {
         Some((m, t)) if t.elapsed().as_secs() < 4 => m.clone(),
-        _ => format!("{} · {} ms", th.name, app.interval.as_millis()),
+        _ => format!("{} · {} ms", th.name, app.interval.as_millis() as u64),
     };
-    let budget = (a.width as usize).saturating_sub(tail.chars().count() + 3);
+    let budget = (a.width as usize).saturating_sub(str_width(&tail) + 3);
     let mut spans = vec![Span::raw(" ")];
     let mut used = 1usize;
     for (k, l) in hints {
-        let need = k.chars().count() + l.chars().count() + 3;
+        let need = str_width(k) + str_width(l) + 3;
         if used + need > budget {
             break;
         }
         used += need;
-        spans.push(Span::styled(k, Style::new().fg(th.accent).add_modifier(Modifier::BOLD)));
+        spans.push(Span::styled(k, Style::new().fg(th.accent).bold()));
         spans.push(Span::styled(format!(" {l}  "), Style::new().fg(th.dim)));
     }
-    f.render_widget(Paragraph::new(Line::from(spans)), a);
+    f.text(a, &[Line::from(spans)], false);
     let c = if app.msg.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs() < 4) { th.title } else { th.dim };
-    f.render_widget(Paragraph::new(Span::styled(format!("{tail} "), Style::new().fg(c))).alignment(Alignment::Right), a);
+    f.text(a, &[Line::from(Span::styled(format!("{tail} "), Style::new().fg(c)))], true);
 }
 
 // ------------------------------------------------------------------- popups
@@ -821,19 +844,14 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
     Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h)
 }
 
-fn popup(f: &mut Frame, area: Rect, th: &Theme, title: &str) -> Rect {
-    f.render_widget(Clear, area);
+fn popup(f: &mut Buffer, area: Rect, th: &Theme, title: &str) -> Rect {
+    f.clear(area);
     paint_bg(f, area, th);
-    let b = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(th.accent))
-        .title_top(Line::from(vec![Span::raw(" "), Span::styled(title, Style::new().fg(th.title).add_modifier(Modifier::BOLD)), Span::raw(" ")]));
-    let inner = b.inner(area);
-    f.render_widget(b, area);
-    inner
+    let left = Line::from(vec![Span::raw(" "), Span::styled(title, Style::new().fg(th.title).bold()), Span::raw(" ")]);
+    f.frame(area, Style::new().fg(th.accent), &left, None)
 }
 
-fn draw_help(f: &mut Frame, area: Rect, th: &Theme) {
+fn draw_help(f: &mut Buffer, area: Rect, th: &Theme) {
     let rows: [(&str, &str); 22] = [
         ("↑ ↓ PgUp PgDn Home End", "move the selection (mouse wheel works too)"),
         ("/  or  F3", "filter by name, command, user or PID"),
@@ -862,12 +880,12 @@ fn draw_help(f: &mut Frame, area: Rect, th: &Theme) {
     let inner = popup(f, a, th, "xtop help");
     let lines: Vec<Line> = rows
         .iter()
-        .map(|(k, d)| Line::from(vec![Span::styled(format!(" {k:<24}"), Style::new().fg(th.accent).add_modifier(Modifier::BOLD)), Span::styled(*d, Style::new().fg(th.fg))]))
+        .map(|(k, d)| Line::from(vec![Span::styled(format!(" {k:<24}"), Style::new().fg(th.accent).bold()), Span::styled(*d, Style::new().fg(th.fg))]))
         .collect();
-    f.render_widget(Paragraph::new(lines), inner);
+    f.text(inner, &lines, false);
 }
 
-fn draw_themes(f: &mut Frame, area: Rect, query: &str, hits: &[usize], sel: usize, th: &Theme) {
+fn draw_themes(f: &mut Buffer, area: Rect, query: &str, hits: &[usize], sel: usize, th: &Theme) {
     // kept to the right so the preview stays visible
     let mut a = centered(area, 48, 24);
     a.x = area.x + (area.width - a.width).saturating_sub(2);
@@ -880,7 +898,7 @@ fn draw_themes(f: &mut Frame, area: Rect, query: &str, hits: &[usize], sel: usiz
     let first = sel.saturating_sub(rows / 2).min(hits.len().saturating_sub(rows));
     let name_w = (inner.width as usize).saturating_sub(12);
     let mut lines = vec![Line::from(vec![
-        Span::styled(" / ", Style::new().fg(th.accent).add_modifier(Modifier::BOLD)),
+        Span::styled(" / ", Style::new().fg(th.accent).bold()),
         Span::styled(query.to_string(), Style::new().fg(th.fg)),
         Span::styled("▏", Style::new().fg(th.accent)),
     ])];
@@ -903,12 +921,12 @@ fn draw_themes(f: &mut Frame, area: Rect, query: &str, hits: &[usize], sel: usiz
     if hits.is_empty() {
         lines.push(Line::from(Span::styled("  no theme matches", Style::new().fg(th.dim))));
     }
-    f.render_widget(Paragraph::new(lines), inner);
+    f.text(inner, &lines, false);
     let hint = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
-    f.render_widget(Paragraph::new(Span::styled(" ↑↓ preview · Enter keep · Esc cancel", Style::new().fg(th.dim))), hint);
+    f.text(hint, &[Line::from(Span::styled(" ↑↓ preview · Enter keep · Esc cancel", Style::new().fg(th.dim)))], false);
 }
 
-fn draw_kill(f: &mut Frame, area: Rect, app: &App, sel: usize, pid: u32, th: &Theme) {
+fn draw_kill(f: &mut Buffer, area: Rect, app: &App, sel: usize, pid: u32, th: &Theme) {
     let a = centered(area, 56, SIGNALS.len() as u16 + 5);
     let name = match app.sys.procs.map.get(&pid) {
         Some(p) => format!("{} ({pid})", p.name),
@@ -921,16 +939,16 @@ fn draw_kill(f: &mut Frame, area: Rect, app: &App, sel: usize, pid: u32, th: &Th
         lines.push(Line::from(vec![
             Span::styled(if i == sel { " ▎" } else { "  " }, Style::new().fg(th.accent).patch(st)),
             Span::styled(format!("{n:>2} "), Style::new().fg(th.dim).patch(st)),
-            Span::styled(format!("{s:<8} "), Style::new().fg(if *n == libc::SIGKILL { th.ramp(1.0) } else { th.fg }).add_modifier(Modifier::BOLD).patch(st)),
+            Span::styled(format!("{s:<8} "), Style::new().fg(if *n == libc::SIGKILL { th.ramp(1.0) } else { th.fg }).bold().patch(st)),
             Span::styled(format!("{d:<30}"), Style::new().fg(th.dim).patch(st)),
         ]));
     }
     lines.push(Line::raw(""));
     lines.push(Line::from(Span::styled(" ↑↓ choose · Enter send · Esc cancel", Style::new().fg(th.dim))));
-    f.render_widget(Paragraph::new(lines), inner);
+    f.text(inner, &lines, false);
 }
 
-fn draw_detail(f: &mut Frame, area: Rect, app: &App, pid: u32, cwd: &str, exe: &str, th: &Theme) {
+fn draw_detail(f: &mut Buffer, area: Rect, app: &App, pid: u32, cwd: &str, exe: &str, th: &Theme) {
     let Some(p) = app.sys.procs.map.get(&pid) else {
         return;
     };
@@ -943,8 +961,8 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App, pid: u32, cwd: &str, exe: &
         kv("parent", format!("{}", p.ppid)),
         kv("user", app.sys.procs.user(p.uid).into_owned()),
         kv("state", format!("{}   threads {}   nice {}   priority {}", p.state as char, p.threads, p.nice, p.pri)),
-        kv("cpu", format!("{:.1}%   time {}", p.cpu, fmt_cpu_time(p.ticks, tck))),
-        kv("memory", format!("{:.1}%   RES {}   VIRT {}", p.mem, fmt_bytes(p.rss), fmt_bytes(p.virt))),
+        kv("cpu", format!("{}%   time {}", fx(p.cpu, 1), fmt_cpu_time(p.ticks, tck))),
+        kv("memory", format!("{}%   RES {}   VIRT {}", fx(p.mem, 1), fmt_bytes(p.rss), fmt_bytes(p.virt))),
         kv("running", fmt_uptime(age)),
         kv("exe", exe.to_string()),
         kv("cwd", cwd.to_string()),
@@ -961,7 +979,7 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App, pid: u32, cwd: &str, exe: &
         };
         lines.insert(5, kv("disk", v));
     }
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    f.text_wrapped(inner, &lines);
 }
 
 #[cfg(test)]
@@ -978,6 +996,13 @@ mod tests {
     }
 
     #[test]
+    fn fixed_decimals() {
+        assert_eq!(format!("{}|{}|{}|{}", fx(0.0, 1), fx(12.345, 2), fx(99.96, 1), fx(2.5, 0)), "0.0|12.35|100.0|3");
+        assert_eq!(format!("{:>6}|{:<4}|{}|{}", fx(4.56789, 2), fx(7, 0), fx(-1.25, 1), fx(-0.01, 1)), "  4.57|7   |-1.3|0.0");
+        assert_eq!(fx(f64::NAN, 1).to_string(), "0.0");
+    }
+
+    #[test]
     fn uptime_and_cpu_time() {
         assert_eq!(fmt_uptime(59.0), "0m 59s");
         assert_eq!(fmt_uptime(3.0 * 3600.0 + 125.0), "3h 02m");
@@ -990,8 +1015,8 @@ mod tests {
     fn braille_graph_fills_from_the_bottom() {
         let mut buf = Buffer::empty(Rect::new(0, 0, 2, 1));
         let data: VecDeque<f32> = [100.0, 100.0, 0.0, 0.0].into_iter().collect();
-        braille_graph(&mut buf, Rect::new(0, 0, 2, 1), &data, 100.0, false, &|_| Color::Red);
-        assert_eq!(buf[(0, 0)].symbol(), "\u{28ff}"); // both columns full
-        assert_eq!(buf[(1, 0)].symbol(), "\u{28c0}"); // zero values keep a one-dot baseline
+        braille_graph(&mut buf, Rect::new(0, 0, 2, 1), &data, 100.0, false, &|_| Color::Rgb(255, 0, 0));
+        assert_eq!(buf[(0, 0)].ch, '\u{28ff}'); // both columns full
+        assert_eq!(buf[(1, 0)].ch, '\u{28c0}'); // zero values keep a one-dot baseline
     }
 }

@@ -8,7 +8,6 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub const HIST: usize = 512;
@@ -214,13 +213,13 @@ impl CpuStat {
         if read_into("/proc/loadavg", buf) {
             let s = String::from_utf8_lossy(buf);
             for (i, t) in s.split_whitespace().take(3).enumerate() {
-                self.load[i] = t.parse().unwrap_or(0.0);
+                self.load[i] = parse_f64(t).unwrap_or(0.0) as f32;
             }
         }
         if read_into("/proc/uptime", buf) {
             let s = String::from_utf8_lossy(buf);
             if let Some(t) = s.split_whitespace().next() {
-                self.uptime = t.parse().unwrap_or(0.0);
+                self.uptime = parse_f64(t).unwrap_or(0.0);
             }
         }
     }
@@ -599,16 +598,150 @@ pub struct HwStat {
     pub gpus: Vec<Gpu>,
     pub gpu_hist: Vec<Hist>,
     amd: Vec<String>,
-    nv: Arc<Mutex<Vec<Gpu>>>,
+    nv: Option<NvSmi>,
+}
+
+/// nvidia-smi started once in loop mode: it prints a line per GPU every 2 seconds, which
+/// each refresh reads without waiting.
+struct NvSmi {
+    pid: libc::pid_t,
+    out: Option<File>,
+    pending: Vec<u8>,
+    gpus: Vec<Gpu>,
+}
+
+unsafe extern "C" {
+    static environ: *const *mut libc::c_char;
+}
+
+/// Start a program found on PATH, with stdin and stderr on /dev/null. Returns its pid and
+/// the read end of a pipe on its stdout, set not to block. Uses posix_spawnp directly,
+/// which is much smaller than `std::process::Command`.
+fn spawn_reader(args: &[&std::ffi::CStr]) -> Option<(libc::pid_t, File)> {
+    use std::os::fd::FromRawFd;
+    let mut argv: Vec<*mut libc::c_char> = args.iter().map(|a| a.as_ptr().cast_mut()).collect();
+    argv.push(std::ptr::null_mut());
+    let mut fds = [0; 2];
+    // SAFETY: plain libc calls; every pointer is to a live local or a NUL-terminated string,
+    // and the file actions and attributes are destroyed before returning
+    unsafe {
+        if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+            return None;
+        }
+        let mut fa: libc::posix_spawn_file_actions_t = std::mem::zeroed();
+        let mut attr: libc::posix_spawnattr_t = std::mem::zeroed();
+        libc::posix_spawn_file_actions_init(&mut fa);
+        libc::posix_spawn_file_actions_addopen(&mut fa, 0, c"/dev/null".as_ptr(), libc::O_RDONLY, 0);
+        libc::posix_spawn_file_actions_adddup2(&mut fa, fds[1], 1);
+        libc::posix_spawn_file_actions_addopen(&mut fa, 2, c"/dev/null".as_ptr(), libc::O_WRONLY, 0);
+        // Rust ignores SIGPIPE; give the child the default back, so it ends when xtop does
+        libc::posix_spawnattr_init(&mut attr);
+        let mut sigs: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut sigs);
+        libc::sigaddset(&mut sigs, libc::SIGPIPE);
+        libc::posix_spawnattr_setsigdefault(&mut attr, &sigs);
+        libc::posix_spawnattr_setflags(&mut attr, libc::POSIX_SPAWN_SETSIGDEF as libc::c_short);
+        let mut pid = 0;
+        let r = libc::posix_spawnp(&mut pid, argv[0], &fa, &attr, argv.as_ptr(), environ);
+        libc::posix_spawn_file_actions_destroy(&mut fa);
+        libc::posix_spawnattr_destroy(&mut attr);
+        libc::close(fds[1]);
+        if r != 0 {
+            libc::close(fds[0]);
+            return None;
+        }
+        libc::fcntl(fds[0], libc::F_SETFL, libc::fcntl(fds[0], libc::F_GETFL) | libc::O_NONBLOCK);
+        Some((pid, File::from_raw_fd(fds[0])))
+    }
+}
+
+impl NvSmi {
+    fn start() -> Option<NvSmi> {
+        let (pid, out) = spawn_reader(&[
+            c"nvidia-smi",
+            c"--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
+            c"--format=csv,noheader,nounits",
+            c"--loop=2",
+        ])?;
+        Some(NvSmi { pid, out: Some(out), pending: Vec::new(), gpus: Vec::new() })
+    }
+
+    /// Take in whatever nvidia-smi printed since the last call.
+    fn poll(&mut self) {
+        let Some(out) = self.out.as_mut() else { return };
+        let mut chunk = [0u8; 4096];
+        loop {
+            match out.read(&mut chunk) {
+                Ok(0) => {
+                    // it stopped (no driver, no GPU): keep what it last said
+                    self.out = None;
+                    self.reap();
+                    break;
+                }
+                Ok(n) => self.pending.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        while let Some(nl) = self.pending.iter().position(|&c| c == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=nl).collect();
+            if let Some((i, g)) = parse_nvidia_line(&String::from_utf8_lossy(&line)) {
+                if i >= self.gpus.len() {
+                    self.gpus.resize(i + 1, Gpu::default());
+                }
+                self.gpus[i] = g;
+            }
+        }
+    }
+
+    fn reap(&mut self) {
+        if self.pid > 0 {
+            // SAFETY: waits for our own child
+            unsafe { libc::waitpid(self.pid, std::ptr::null_mut(), 0) };
+            self.pid = 0;
+        }
+    }
+}
+
+impl Drop for NvSmi {
+    fn drop(&mut self) {
+        if self.pid > 0 {
+            // SAFETY: signals our own child, which has not been reaped yet
+            unsafe { libc::kill(self.pid, libc::SIGTERM) };
+        }
+        self.reap();
+    }
+}
+
+/// One line of nvidia-smi output: index, name, utilisation, memory used and total in MiB,
+/// temperature, power. Fields it cannot read come as "[N/A]".
+fn parse_nvidia_line(l: &str) -> Option<(usize, Gpu)> {
+    let f: Vec<&str> = l.split(',').map(str::trim).collect();
+    if f.len() < 7 {
+        return None;
+    }
+    let gpu = Gpu {
+        name: f[1].to_string(),
+        util: parse_f64(f[2]).unwrap_or(0.0) as f32,
+        mem_used: f[3].parse::<u64>().unwrap_or(0) << 20,
+        mem_total: f[4].parse::<u64>().unwrap_or(0) << 20,
+        temp: parse_f64(f[5]).map(|v| v as f32),
+        power: parse_f64(f[6]).map(|v| v as f32),
+    };
+    Some((f[0].parse().ok()?, gpu))
 }
 
 impl HwStat {
     fn init(&mut self) {
         // hwmon temperature inputs
         if let Ok(rd) = fs::read_dir("/sys/class/hwmon") {
-            let mut dirs: Vec<_> = rd.flatten().map(|e| e.path()).collect();
-            dirs.sort();
-            for d in dirs {
+            // hwmon0, hwmon1, ... in number order
+            let mut dirs: Vec<(u32, std::path::PathBuf)> = rd
+                .flatten()
+                .map(|e| (e.file_name().to_str().and_then(|n| n.strip_prefix("hwmon")).and_then(|n| n.parse().ok()).unwrap_or(u32::MAX), e.path()))
+                .collect();
+            dirs.sort_unstable_by_key(|d| d.0);
+            for (_, d) in dirs {
                 let chip = read_string(&format!("{}/name", d.display())).unwrap_or_default();
                 for n in 1..=12 {
                     let input = format!("{}/temp{n}_input", d.display());
@@ -647,44 +780,7 @@ impl HwStat {
                 }
             }
         }
-        // NVIDIA via nvidia-smi on a background thread (polled every 2 s)
-        let shared = self.nv.clone();
-        std::thread::spawn(move || {
-            loop {
-                let out = std::process::Command::new("nvidia-smi")
-                    .args([
-                        "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
-                        "--format=csv,noheader,nounits",
-                    ])
-                    .output();
-                let Ok(out) = out else { return };
-                if !out.status.success() {
-                    return;
-                }
-                let text = String::from_utf8_lossy(&out.stdout);
-                let gpus: Vec<Gpu> = text
-                    .lines()
-                    .filter_map(|l| {
-                        let f: Vec<&str> = l.split(',').map(str::trim).collect();
-                        if f.len() < 6 {
-                            return None;
-                        }
-                        Some(Gpu {
-                            name: f[0].to_string(),
-                            util: f[1].parse().unwrap_or(0.0),
-                            mem_used: f[2].parse::<u64>().unwrap_or(0) << 20,
-                            mem_total: f[3].parse::<u64>().unwrap_or(0) << 20,
-                            temp: f[4].parse().ok(),
-                            power: f[5].parse().ok(),
-                        })
-                    })
-                    .collect();
-                if let Ok(mut g) = shared.lock() {
-                    *g = gpus;
-                }
-                std::thread::sleep(std::time::Duration::from_secs(2));
-            }
-        });
+        self.nv = NvSmi::start();
     }
 
     fn update_sensors(&mut self, buf: &mut Vec<u8>) {
@@ -724,7 +820,7 @@ impl HwStat {
     fn update_gpus(&mut self) {
         let mut v: Vec<Gpu> = Vec::new();
         for dev in &self.amd {
-            let util = read_string(&format!("{dev}/gpu_busy_percent")).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            let util = read_string(&format!("{dev}/gpu_busy_percent")).and_then(|s| parse_f64(&s)).unwrap_or(0.0) as f32;
             let used = read_string(&format!("{dev}/mem_info_vram_used")).and_then(|s| s.parse().ok()).unwrap_or(0);
             let total = read_string(&format!("{dev}/mem_info_vram_total")).and_then(|s| s.parse().ok()).unwrap_or(0);
             let temp = fs::read_dir(format!("{dev}/hwmon"))
@@ -732,12 +828,13 @@ impl HwStat {
                 .and_then(|mut r| r.next())
                 .and_then(|e| e.ok())
                 .and_then(|e| read_string(&format!("{}/temp1_input", e.path().display())))
-                .and_then(|s| s.parse::<f32>().ok())
-                .map(|t| t / 1000.0);
+                .and_then(|s| parse_f64(&s))
+                .map(|t| t as f32 / 1000.0);
             v.push(Gpu { name: "AMD GPU".into(), util, mem_used: used, mem_total: total, temp, power: None });
         }
-        if let Ok(g) = self.nv.lock() {
-            v.extend(g.iter().cloned());
+        if let Some(nv) = &mut self.nv {
+            nv.poll();
+            v.extend(nv.gpus.iter().cloned());
         }
         if self.gpu_hist.len() < v.len() {
             self.gpu_hist.resize(v.len(), Hist::default());
@@ -750,6 +847,27 @@ impl HwStat {
 }
 
 // ----------------------------------------------------------------- pressure
+
+/// A decimal number such as `12`, `-0.5` or `3.25`. Smaller than `str::parse::<f64>`,
+/// which brings large tables into the binary, and exact enough for what /proc reports.
+pub fn parse_f64(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let (neg, s) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let (int, frac) = s.split_once('.').unwrap_or((s, ""));
+    if (int.is_empty() && frac.is_empty()) || !int.bytes().chain(frac.bytes()).all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut v = int.bytes().fold(0.0, |v, c| v * 10.0 + (c - b'0') as f64);
+    let mut unit = 1.0;
+    for c in frac.bytes() {
+        unit /= 10.0;
+        v += (c - b'0') as f64 * unit;
+    }
+    Some(if neg { -v } else { v })
+}
 
 /// Share of the last 10 seconds in which at least one task was stalled waiting for the
 /// resource, in percent. `None` when the kernel has no pressure stall information.
@@ -772,7 +890,7 @@ impl Pressure {
 /// The `avg10` value of the `some` line of a /proc/pressure file.
 fn parse_pressure(buf: &[u8]) -> Option<f32> {
     let line = std::str::from_utf8(buf).ok()?.lines().find_map(|l| l.strip_prefix("some "))?;
-    line.split_ascii_whitespace().find_map(|f| f.strip_prefix("avg10="))?.parse().ok()
+    parse_f64(line.split_ascii_whitespace().find_map(|f| f.strip_prefix("avg10="))?).map(|v| v as f32)
 }
 
 // ---------------------------------------------------------------- processes
@@ -1198,6 +1316,28 @@ mod tests {
         c.ingest(&stat(&[(0, 20, 180), (1, 5, 5), (2, 100, 100), (3, 100, 100)]));
         assert_eq!(c.core_ids, [0, 1, 2, 3]);
         assert_eq!(c.cores, [10.0, 0.0, 50.0, 0.0]);
+    }
+
+    #[test]
+    fn decimals_parse() {
+        assert_eq!(parse_f64("0.52"), Some(0.52));
+        assert_eq!(parse_f64(" 12 "), Some(12.0));
+        assert_eq!(parse_f64("-3.5"), Some(-3.5));
+        assert_eq!(parse_f64(".5"), Some(0.5));
+        assert_eq!(parse_f64("123456.78"), Some(123456.78));
+        for bad in ["", ".", "[N/A]", "1.2.3", "1e5", "-"] {
+            assert_eq!(parse_f64(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn nvidia_lines() {
+        let (i, g) = parse_nvidia_line("1, NVIDIA GeForce RTX 3080, 42, 1024, 10240, 61, 220.50\n").unwrap();
+        assert_eq!((i, g.name.as_str(), g.util, g.mem_used, g.mem_total), (1, "NVIDIA GeForce RTX 3080", 42.0, 1024 << 20, 10240 << 20));
+        assert_eq!((g.temp, g.power), (Some(61.0), Some(220.5)));
+        let (_, g) = parse_nvidia_line("0, Tesla T4, 0, 0, 15360, 35, [N/A]").unwrap();
+        assert_eq!(g.power, None);
+        assert!(parse_nvidia_line("No devices were found").is_none());
     }
 
     #[test]

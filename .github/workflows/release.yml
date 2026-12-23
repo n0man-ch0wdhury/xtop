@@ -6,48 +6,68 @@ on:
   push:
     tags: ["v*"]
   pull_request:
-    paths: ["src/**", "Cargo.*", ".cargo/**", ".github/workflows/release.yml"]
+    paths: ["src/**", "Cargo.*", ".cargo/**", "themes/**", "build-tiny.sh", ".github/workflows/release.yml"]
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: build ${{ matrix.arch }}
+    name: build ${{ matrix.arch }} ${{ matrix.flavour }}
     runs-on: ${{ matrix.runner }}
     strategy:
-      # one architecture failing should not hide whether the other builds
+      # one build failing should not hide whether the others work
       fail-fast: false
       matrix:
+        arch: [x86_64, aarch64]
+        # fast: the normal release build. tiny: under 200 KB, see build-tiny.sh
+        flavour: [fast, tiny]
         include:
           - arch: x86_64
             runner: ubuntu-24.04
           - arch: aarch64
             runner: ubuntu-24.04-arm
+          - flavour: fast
+            toolchain: stable
+            suffix: ""
+          - flavour: tiny
+            # the nightly build-tiny.sh was tested with; update both together
+            toolchain: nightly-2026-12-23
+            suffix: -tiny
     env:
       TARGET: ${{ matrix.arch }}-unknown-linux-musl
+      NAME: xtop-${{ matrix.arch }}-linux${{ matrix.suffix }}
       # replaces target-cpu=native from .cargo/config.toml, so the binary runs on any CPU of this type
       RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: stable
+          toolchain: ${{ matrix.toolchain }}
           targets: ${{ matrix.arch }}-unknown-linux-musl
-      - run: cargo build --release --locked --target "$TARGET"
+          components: ${{ matrix.flavour == 'tiny' && 'rust-src' || '' }}
+      - name: build
+        run: |
+          if [ "${{ matrix.flavour }}" = tiny ]; then
+            XTOP_NIGHTLY="${{ matrix.toolchain }}" sh build-tiny.sh "${{ matrix.arch }}"
+            echo "BIN=target/$TARGET/tiny/xtop" >> "$GITHUB_ENV"
+          else
+            cargo build --release --locked --target "$TARGET"
+            echo "BIN=target/$TARGET/release/xtop" >> "$GITHUB_ENV"
+          fi
       - name: check that it is static and runs
         run: |
-          bin="target/$TARGET/release/xtop"
-          file "$bin"
+          file "$BIN"
           # "statically linked", or "static-pie linked" for a position-independent one
-          file "$bin" | grep -Eq '(statically|static-pie) linked'
-          "$bin" --version
-          "$bin" --snapshot 120x40 > /dev/null
-          cp "$bin" "xtop-${{ matrix.arch }}-linux"
+          file "$BIN" | grep -Eq '(statically|static-pie) linked'
+          "$BIN" --version
+          "$BIN" --snapshot 120x40 > /dev/null
+          ls -l "$BIN"
+          cp "$BIN" "$NAME"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: xtop-${{ matrix.arch }}-linux
-          path: xtop-${{ matrix.arch }}-linux
+          name: ${{ env.NAME }}
+          path: ${{ env.NAME }}
           if-no-files-found: error
 
   publish:

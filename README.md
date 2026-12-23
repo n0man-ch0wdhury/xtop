@@ -36,6 +36,12 @@ It downloads the binary of the latest release for x86_64 or ARM64 and checks it 
 release's `SHA256SUMS`. The binary is static, so it runs on any Linux distro. Only the final copy
 uses `sudo`. Run it again to update, and remove xtop with `sudo rm /usr/local/bin/xtop`.
 
+For the [tiny build](#tiny-build), under 200 KB and up to 10% slower, add `XTOP_TINY=1`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/n0man-ch0wdhury/xtop/main/install.sh | XTOP_TINY=1 sh
+```
+
 On other CPUs, or before the first release, it builds from source instead, which needs tar, a C
 compiler and Rust 1.88 or newer. A build of your own is tuned for your CPU and about 20% faster
 than the release binary. To build from source anyway, set `XTOP_SOURCE=1`, or `XTOP_REF` to a
@@ -180,7 +186,11 @@ Command-line options override the file. Only the theme is saved by xtop itself.
 - **Cheap data structures.** Processes live in a map with a multiplicative integer hasher.
   Tree guides are stored as a bit mask per row and expanded only for visible rows.
 - **Redraw only when something changed.** The loop blocks until the next tick or input event, and
-  ratatui sends only the cells that differ from the previous frame.
+  only the cells that differ from the previous frame are sent to the terminal.
+- **A small terminal layer of its own.** `src/term.rs` draws into a grid of cells, and handles raw
+  mode, keys and mouse clicks, in about 800 lines instead of ratatui and crossterm. Rendering a
+  frame became almost twice as fast (0.27 ms instead of 0.47 ms for the release binary, on a
+  Ryzen 5 7535HS).
 - **Release profile:** `opt-level = 3`, fat LTO, one codegen unit, `panic = "abort"`, stripped,
   native CPU tuning.
 
@@ -193,9 +203,36 @@ Measured on a 2-core VM with 70 processes (release build):
 | Render a 200x60 frame | 0.3 to 0.4 ms |
 | Peak memory (RSS) | 3.9 MB |
 | CPU used while idle at the 1 s refresh | about 0.1% of one core |
-| Binary size | about 0.9 MB |
+| Binary size | 0.7 MB static release, under 200 KB [tiny](#tiny-build) |
 
 Process count dominates: collection cost grows linearly with the number of processes.
+
+## Tiny build
+
+Linux once fit on a 1.44 MB floppy, with room for the programs. xtop's tiny build is 199 KB,
+a single static file for x86_64 or ARM64 with every feature of the normal one:
+
+```sh
+rustup toolchain install nightly-2026-12-23 --profile minimal -c rust-src -t x86_64-unknown-linux-musl
+sh build-tiny.sh
+```
+
+How it got from 1,140 KB (v0.1.0) to 199 KB:
+
+| Step | Size |
+| --- | --- |
+| v0.1.0 release binary | 1,140 KB |
+| Optimise for size (`opt-level = "z"`) | 939 KB |
+| Rebuild std for size, with no panic messages, unwinding or backtraces | 465 KB |
+| Own terminal layer instead of ratatui and crossterm | 330 KB |
+| Theme palettes packed into bytes while compiling; `nvidia-smi` started once, not polled from a thread | 272 KB |
+| Only the 8 palette colours that are used; no float formatting or parsing tables | 231 KB |
+| `posix_spawn` instead of `std::process::Command`; errors printed without `Debug` | 207 KB |
+| No page padding, no libm `powf`, no 128-bit number formatting | 199 KB |
+
+The tiny build is up to 10% slower than the normal release binary, still faster than v0.1.0, and
+ends without a message if it panics.
+CI fails a build that goes over 200,000 bytes. The releases carry it as `xtop-<cpu>-linux-tiny`.
 
 ## Tested, and not tested
 
